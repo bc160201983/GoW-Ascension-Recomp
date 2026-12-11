@@ -9,7 +9,7 @@ POSTER = 'BilalReloaded'
 POSTED_BY = f'Port by {POSTER}'
 LINKS = (
     ('youtube', 'YouTube', 'https://www.youtube.com/@BilalReloaded'),
-    ('github', 'GitHub', 'https://github.com/bc160201983'),
+    ('github', 'GitHub', 'https://github.com/bc160201983/GoW-Ascension-Recomp'),
     ('patreon', 'Patreon', 'https://www.patreon.com/cw/bilalreloaded'),
 )
 

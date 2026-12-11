@@ -1,0 +1,207 @@
+{
+ "0ba158527a13c8a5": {
+  "kind": "lit",
+  "control": "triangle",
+  "size": [
+   128,
+   128
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "46f61a90a08df7a6": {
+  "kind": "lit",
+  "control": "circle",
+  "size": [
+   128,
+   128
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "d0a0a6032628a695": {
+  "kind": "lit",
+  "control": "square",
+  "size": [
+   128,
+   128
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "f18a8f53181a3db7": {
+  "kind": "lit",
+  "control": "square",
+  "size": [
+   64,
+   64
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "270570bbcbc08b51": {
+  "kind": "unlit",
+  "control": "triangle",
+  "size": [
+   128,
+   128
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "05fa3ae4b278b6c2": {
+  "kind": "unlit",
+  "control": "circle",
+  "size": [
+   128,
+   128
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "a6f6c4ec73c91b0e": {
+  "kind": "unlit",
+  "control": "square",
+  "size": [
+   128,
+   128
+  ],
+  "box": null,
+  "slant": 0.0
+ },
+ "de3893c958d12896": {
+  "kind": "bare",
+  "control": "r1",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   20,
+   48,
+   248,
+   216
+  ],
+  "slant": 0.12
+ },
+ "f7ade4a0f36d06a6": {
+  "kind": "bare",
+  "control": "l2",
+  "size": [
+   128,
+   64
+  ],
+  "box": [
+   28,
+   4,
+   228,
+   116
+  ],
+  "slant": 0.0
+ },
+ "1a083bc5111b99a7": {
+  "kind": "plate",
+  "control": "r1",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   16,
+   64,
+   236,
+   192
+  ],
+  "slant": 0.0
+ },
+ "9ad22ac3c1001904": {
+  "kind": "plate",
+  "control": "l1",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   32,
+   76,
+   224,
+   188
+  ],
+  "slant": 0.0
+ },
+ "45317599c3acb2c1": {
+  "kind": "plate",
+  "control": "l2",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   32,
+   72,
+   232,
+   184
+  ],
+  "slant": 0.0
+ },
+ "5b53c13547d69f76": {
+  "kind": "plate",
+  "control": "l2",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   48,
+   112,
+   220,
+   208
+  ],
+  "slant": 0.0
+ },
+ "ce10eecbbdcb10d8": {
+  "kind": "plate",
+  "control": "r2",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   32,
+   112,
+   224,
+   220
+  ],
+  "slant": 0.0
+ },
+ "862a430dc0a5d614": {
+  "kind": "plate",
+  "control": "l3",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   48,
+   72,
+   232,
+   192
+  ],
+  "slant": 0.0
+ },
+ "4d24631ee4ed185e": {
+  "kind": "plate",
+  "control": "r3",
+  "size": [
+   128,
+   128
+  ],
+  "box": [
+   32,
+   72,
+   236,
+   192
+  ],
+  "slant": 0.0
+ }
+}

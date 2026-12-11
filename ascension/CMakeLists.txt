@@ -127,6 +127,21 @@ elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND ASCENSION_PGO STREQUAL "USE")
     message(STATUS "PGO: optimising with ${ASCENSION_PGO_PROFILE}")
 endif()
 
+# ASCENSION_NO_AVX2 (host/noavx2, GitHub #50): the fallback exe for CPUs
+# without AVX2/FMA (Sandy/Ivy Bridge, AMD FX ...; SSE4.2 is the floor),
+# shipped as AscensionRecomp.sse.exe beside the main exe; the launcher starts
+# it when the CPU has no AVX2. Lifted PPU and SPU code without AVX2/FMA, every
+# CPUID gate in the kit answers "no AVX2" (PS3_NO_AVX2), and
+# host/noavx2/src/noavx2_env.c forces off the switches whose code is AVX2 with
+# no CPU check of its own. OFF (default): nothing changes.
+option(ASCENSION_NO_AVX2 "Fallback exe for CPUs without AVX2/FMA (AscensionRecomp.sse.exe)" OFF)
+if(ASCENSION_NO_AVX2)
+    set(ASCENSION_PPU_AVX2 OFF CACHE BOOL "Lifted PPU code for AVX2 + FMA CPUs (clang-cl)" FORCE)
+    set(ASCENSION_SPU_FMA OFF CACHE BOOL "Lifted SPU code uses FMA3 (needs a CPU with FMA)" FORCE)
+    set(ASCENSION_SPU_AVX2 OFF CACHE BOOL "Lifted SPU code uses AVX2" FORCE)
+    add_compile_definitions(PS3_NO_AVX2=1)
+    message(STATUS "NO_AVX2:         fallback exe for CPUs without AVX2/FMA (SSE4.2)")
+endif()
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
 
@@ -235,11 +250,18 @@ add_executable(${PROJECT_NAME}
     # PPU_VRAM_GUARD: the VRAM manager's copy/move argument check
     # (tools/vram_guard_patch.py hooks the two lifted functions into it).
     "${CMAKE_CURRENT_SOURCE_DIR}/host/ascension_vram_guard.cpp"
+    # PS3_BTN_TEXT: the rage meter's "L3"/"R3" follow the input used last
+    # (tools/btntext_patch.py hooks func_00025070 into it).
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/ascension_btntext.cpp"
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+if(ASCENSION_NO_AVX2)
+    # forced switches, illegal-instruction logger, NA_NO_FMA3 (host/noavx2)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host/noavx2/src/noavx2_env.c")
+endif()
 # The boot harness asks the title before booting (ascension_pre_main in
 # host/ascension_defaults.cpp): SPU_FN_REPLAY runs a replay instead of the game.
 set_property(SOURCE "${PS3RECOMP_DIR}/runtime/ppu/tests/boot_main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS ASCENSION_PRE_MAIN)
@@ -352,7 +374,9 @@ if(SPU_SOURCES)
         else()
             set(SPU_NOWARN "-w")
         endif()
-        if(PORT_HAS_MSSE41)
+        if(PORT_HAS_MSSE41 AND ASCENSION_NO_AVX2)
+            set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-msse4.2${SPU_FMA_FLAG};${SPU_ROUNDING_MATH};${SPU_NOWARN}${SPU_CG2_FLAGS}")
+        elseif(PORT_HAS_MSSE41)
             set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-msse4.1${SPU_FMA_FLAG};${SPU_ROUNDING_MATH};${SPU_NOWARN}${SPU_CG2_FLAGS}")
         else()
             set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;${SPU_ROUNDING_MATH};${SPU_NOWARN}")
@@ -515,6 +539,9 @@ if(MSVC)
     set(PPU_OPTS "/w;/bigobj")
     if(ASCENSION_PPU_AVX2 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         string(APPEND PPU_OPTS ";/arch:AVX2;/clang:-mfma;/clang:-ffp-contract=off")
+    elseif(ASCENSION_NO_AVX2 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # noavx2: SSE4.2, so ppu_vmx.h's SSE forms are on; no contraction.
+        string(APPEND PPU_OPTS ";/clang:-msse4.2;/clang:-ffp-contract=off")
     endif()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "${PPU_OPTS}${PPU_OLD_MEM}")

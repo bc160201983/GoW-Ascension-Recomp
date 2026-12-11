@@ -547,16 +547,56 @@ def online_on(s):
     return s.get('online') == '1'
 
 
+# CPUs without AVX2 (GitHub #50, host/noavx2): AscensionRecomp.exe is built for AVX2 + FMA (Intel Haswell 2013+,
+# AMD Excavator / Ryzen) and stops at once with 0xC000001D elsewhere. The package carries a second build for SSE4.2
+# CPUs (Intel Nehalem 2008 .. Ivy Bridge, AMD FX), AscensionRecomp.sse.exe (and AscensionRecomp.online.sse.exe);
+# PLAY starts it on such a CPU. Windows' own feature query: PF_AVX2_INSTRUCTIONS_AVAILABLE (40) is TRUE only when the
+# CPU has AVX2 and the OS saves the ymm state (every AVX2 CPU also has FMA3); PF_SSE4_2_INSTRUCTIONS_AVAILABLE (38).
+# A Windows too old to know feature 40 answers FALSE: the slower build then, never a crash.
+# GOWA_FORCE_SSE_EXE=1: start the .sse build on any CPU (tests).
+_cpu = {}
+
+
+def cpu_feature(pf):
+    if pf not in _cpu:
+        try:
+            import ctypes
+            _cpu[pf] = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(pf)) if WINDOWS else True
+        except Exception:
+            _cpu[pf] = True
+    return _cpu[pf]
+
+
+def cpu_has_avx2():
+    return os.environ.get('GOWA_FORCE_SSE_EXE') != '1' and cpu_feature(40)
+
+
+def cpu_too_old():
+    """No SSE4.2: neither build runs (Core 2, Phenom II / Athlon II and older)."""
+    return WINDOWS and not cpu_feature(38)
+
+
+def sse_twin(exe):
+    """The SSE4.2 build beside `exe` (AscensionRecomp.exe -> AscensionRecomp.sse.exe), when this CPU needs it and it
+    is there; else `exe` itself."""
+    if not WINDOWS or cpu_has_avx2():
+        return exe
+    p = Path(exe)
+    twin = p.with_name(p.stem + '.sse' + p.suffix)
+    return str(twin) if twin.is_file() else exe
+
+
 def play_exe(s):
-    """The executable to start: the online build while online is on and that file exists, else game_exe."""
+    """The executable to start: the online build while online is on and that file exists, else game_exe; on a CPU
+    without AVX2 its .sse twin when there is one (sse_twin)."""
     exe = s.get('online_exe', '')
     if online_on(s) and exe and Path(exe).is_file() and not port_dlls_missing(exe):
-        return exe
+        return sse_twin(exe)
     base = installed_exe(s['game_exe'])
     beside = Path(base).with_name('AscensionRecomp.online.exe')   # the tester package puts it there
     if online_on(s) and beside.is_file():
-        return str(beside)
-    return base
+        return sse_twin(str(beside))
+    return sse_twin(base)
 
 
 def installed_exe(exe):
@@ -1677,6 +1717,9 @@ def missing(s, split_ok=False):
     """What PLAY cannot start without, as text. `split_ok`: leave out the game files
     whose split parts are there (the window's PLAY offers to join them)."""
     out = []
+    if cpu_too_old():
+        out.append(tr('a processor with SSE4.2 (Intel Core i3/i5/i7 from 2008 on, AMD FX or Ryzen): this one is too old '
+                      'for the game'))
     if not Path(play_exe(s)).is_file():
         out.append(tr("the game's executable ({path})", path=play_exe(s)))
     else:
@@ -1740,6 +1783,8 @@ def prepare_game(s, status=lambda m: None):
     apply_save_settings(s)
     status(tr('Preparing the mods…'))
     env = game_environment(s)
+    from . import button_icons   # Xbox button icons (2026-12-10): in front of the HD pack's folder, if any
+    button_icons.environment(s, env, play_exe(s), status)
     return env, mounted
 
 

@@ -666,5 +666,18 @@
   "Private party: Ready / Start, 3 players": "Grupo privado: Listo / Empezar, 3 jugadores",
   "Text chat online": "Chat de texto en línea",
   "Online: skip the multiplayer tutorial": "En línea: saltar el tutorial multijugador",
-  "Floor squares and Delphi sky fixed": "Arreglados los cuadros del suelo y el cielo de Delfos"
+  "Floor squares and Delphi sky fixed": "Arreglados los cuadros del suelo y el cielo de Delfos",
+  "a processor with SSE4.2 (Intel Core i3/i5/i7 from 2008 on, AMD FX or Ryzen): this one is too old for the game": "un procesador con SSE4.2 (Intel Core i3/i5/i7 desde 2008, AMD FX o Ryzen): este es demasiado antiguo para el juego",
+  "The game stopped (code {code}) on an instruction your processor does not have, in the build for processors without AVX2 (AscensionRecomp.sse.exe). This is a bug in the port: please send this run's log (the line starting with [noavx2] names the place).\n\nOpen this run's log?": "El juego se detuvo (código {code}) en una instrucción que tu procesador no tiene, en la versión para procesadores sin AVX2 (AscensionRecomp.sse.exe). Es un error del port: envía el registro de esta partida (la línea que empieza con [noavx2] indica el lugar).\n\n¿Abrir el registro de esta partida?",
+  "The game stopped on an instruction this processor does not have.": "El juego se detuvo en una instrucción que este procesador no tiene.",
+  "Xbox and keyboard button icons": "Iconos de botones de Xbox y de teclado",
+  "Fight prompts and rage meter labels": "Avisos de combate y etiquetas del medidor de furia",
+  "Mouse cursor hidden in game": "Cursor del ratón oculto en el juego",
+  "Numpad keys fixed": "Teclas del teclado numérico arregladas",
+  "Older CPUs without AVX2 (slower)": "Procesadores antiguos sin AVX2 (más lento)",
+  "Xbox button icons": "Iconos de botones de Xbox",
+  "The game shows Xbox buttons (A, B, X, Y, LB, RB, LT, RT, sticks, View, Menu) instead of the PlayStation ones. Restart the game after changing it.": "El juego muestra los botones de Xbox (A, B, X, Y, LB, RB, LT, RT, sticks, Vista, Menú) en lugar de los de PlayStation. Reinicia el juego después de cambiarlo.",
+  "Keyboard key icons": "Iconos de teclas del teclado",
+  "When you play with the keyboard and mouse, the game shows the keys you bound below instead of controller buttons, and switches back as soon as you use a controller.": "Cuando juegas con teclado y ratón, el juego muestra las teclas que asignaste abajo en lugar de los botones del mando, y vuelve a los botones en cuanto usas un mando.",
+  "This version of the game cannot show Xbox button icons.": "Esta versión del juego no puede mostrar iconos de botones de Xbox."
 }

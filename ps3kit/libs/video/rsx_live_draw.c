@@ -5294,6 +5294,65 @@ static ID3D12Resource* ld_texpack_upload(u64 hash, const rsx_dsp_texture* t, u32
     return r;
 }
 
+/* LD_TEX_PACK_ALT (2026-12-10): a pack texture rewritten in place with its other picture (keyboard / controller
+ * button icons), so every cache entry and view that uses it shows the new one at once. Same queue as the draws:
+ * the barrier to COPY_DEST waits for the earlier draws that read it. 0: not the same size, levels or format. */
+static int ld_texpack_rewrite(void* gpu, const rsx_texpack_image* im)
+{
+    ID3D12Resource* tex = (ID3D12Resource*)gpu;
+    if (!tex || !im->n) return 0;
+    D3D12_RESOURCE_DESC rd;
+    tex->lpVtbl->GetDesc(tex, &rd);
+    const DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;   /* 0.2.2 release (no BC7): pack textures are RGBA8 */
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.Width != im->w[0] || rd.Height != im->h[0] ||
+        rd.MipLevels != im->n || rd.Format != fmt || rd.DepthOrArraySize != 1) return 0;
+    u64 total = 0;
+    for (u32 m = 0; m < im->n; m++) total += 511u + (u64)((im->w[m] * 4u + 255) & ~255u) * im->h[m];
+    if (!ld_upload_reserve(total)) return 0;
+    if ((((u64)g.upload_used + 511u) & ~(u64)511u) + total > UPLOAD_SIZE) return 0;
+    D3D12_RESOURCE_BARRIER b = {0};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = tex;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    LD_CL(ResourceBarrier, 1, &b);
+    for (u32 m = 0; m < im->n; m++) {
+        const u32 rb = im->w[m] * 4u, pitch = (rb + 255) & ~255u;
+        const u32 start = (g.upload_used + 511) & ~511u;
+        for (u32 y = 0; y < im->h[m]; y++)
+            memcpy(g.upload_mapped + start + (size_t)y * pitch, im->data[m] + (size_t)y * rb, rb);
+        D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+        src.pResource = g.upload; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = start;
+        src.PlacedFootprint.Footprint.Format = fmt;
+        src.PlacedFootprint.Footprint.Width = im->w[m];
+        src.PlacedFootprint.Footprint.Height = im->h[m];
+        src.PlacedFootprint.Footprint.Depth = 1;
+        src.PlacedFootprint.Footprint.RowPitch = pitch;
+        dst.pResource = tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = m;
+        LD_CL(CopyTextureRegion, &dst, 0, 0, 0, &src, NULL);
+        g.upload_used = start + pitch * im->h[m];
+    }
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    LD_CL(ResourceBarrier, 1, &b);
+    return 1;
+}
+/* Once a frame: the pictures for the input used last (cellPad.c g_pad_last_kb). LD_TEX_PACK_ALT_FLIP=<s> (test):
+ * switch every <s> seconds instead. */
+static void ld_texpack_alt_poll(void)
+{
+    static int n = -1; static int flip = 0;
+    if (n < 0) { n = rsx_texpack_pack_on() ? rsx_texpack_alt_count() : 0;
+                 const char* e = getenv("LD_TEX_PACK_ALT_FLIP"); flip = e ? atoi(e) : 0; }
+    if (!n) return;
+    int want;
+    if (flip > 0) want = (int)((GetTickCount64() / 1000u / (u32)flip) & 1u);
+    else { extern volatile long g_pad_last_kb; want = g_pad_last_kb == 1; }
+    rsx_texpack_alt_set(want, UPLOAD_SIZE - (1u << 20), ld_texpack_rewrite);
+}
+
 static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
 {
     const u32 base_fmt = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
@@ -8871,7 +8930,11 @@ static int w2_ab_init(void)
     e = getenv("W2_FIFO");       g_w2_fifo = e && *e == '1';
     e = getenv("W2_FIFO_VERIFY"); g_w2_fifo_verify = e && *e == '1';
     e = getenv("W2_IDX");        g_w2_idx = e && *e == '1' && !getenv("RSX_A010_GEOM") && !getenv("RSX_DRAW_CSV") &&
-                                            IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */);
+                                            IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */)
+#ifdef PS3_NO_AVX2
+                                            && 0   /* noavx2 fallback exe */
+#endif
+                                            ;
     e = getenv("W2_IDX_VERIFY"); g_w2_idx_verify = e && *e == '1';
     e = getenv("W2_LEAN");       g_w2_lean = e && *e == '1';
     s_w2_lm_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
@@ -30483,6 +30546,7 @@ void rsx_live_draw_present(u32 buffer_id)
     ld_dop_present();   /* DRAW-COST: DRAWOPT_AB windows and counter lines (when asked for) */
     ld_capture_poll();
     ld_tex_redo_poll();   /* F11 */
+    ld_texpack_alt_poll();   /* LD_TEX_PACK_ALT: keyboard / controller button icons */
     ld_method_dump();
     ld_shader_stats_poll();   /* LD_SHADER_STATS */
 

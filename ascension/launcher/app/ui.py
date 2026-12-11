@@ -28,7 +28,8 @@ from .music import Music
 from .native import mac_dock, register_font
 from . import social
 from . import updater
-texpack = None   # 0.2.1 release: no HD texture pack
+texpack = None   # release: no HD texture pack
+from . import button_icons
 from . import widgets as W
 from .look import (ACCENT, ACCENT_HI, BG, CARD, GOLD, LINE, LOG_BG, LOG_FG, MUTED, OFF, PAGES, PANEL, TEXT, Look,
     translated)
@@ -62,6 +63,9 @@ AVX2_MESSAGE = ('The game could not run on this processor (code {code}).\n\n'
                 'Older CPUs such as the i7-2600, i7-3770, AMD FX and some Pentium/Celeron chips do not have it. '
                 'Settings and updates cannot fix this.\n\n'
                 "Open this run's log?")
+AVX2_SSE_MESSAGE = ('The game stopped (code {code}) on an instruction your processor does not have, in the build for '
+                    'processors without AVX2 (AscensionRecomp.sse.exe). This is a bug in the port: please send this '
+                    "run's log (the line starting with [noavx2] names the place).\n\nOpen this run's log?")
 GPU_MESSAGE = ('The game stopped (code {code}): your graphics card ({gpu}) could not build the game\'s shaders.\n\n'
                'The game needs a DirectX 12 card with Shader Model 6. Older integrated Intel graphics '
                '(HD 4000 / 4600 / 5000 and older) usually cannot run it. Try updating the graphics driver; '
@@ -681,6 +685,14 @@ class Launcher(Look):
             self.check(f, 'pad_rumble', tr('Vibration'),
                        tr('Off: the controller never vibrates. Can help a wireless controller that stops '
                           'responding while it vibrates.'))
+        if button_icons.XBOX_ICONS.is_dir():   # 2026-12-10: a small texture pack (app/button_icons.py)
+            self.check(f, 'xbox_icons', tr('Xbox button icons'),
+                       tr('The game shows Xbox buttons (A, B, X, Y, LB, RB, LT, RT, sticks, View, Menu) instead '
+                          'of the PlayStation ones. Restart the game after changing it.'))
+        if button_icons.XBOX_ICONS.is_dir():
+            self.check(f, 'keyboard_icons', tr('Keyboard key icons'),
+                       tr('When you play with the keyboard and mouse, the game shows the keys you bound below instead '
+                          'of controller buttons, and switches back as soon as you use a controller.'))
         self.section(f, tr('Keyboard'))
         if remap_keys:
             self.build_keyboard_tab(self.table_frame(f))
@@ -2313,7 +2325,7 @@ class Launcher(Look):
                      'on for single player).', n=len(dropped))
         else:
             msg = tr('Game running… the log is in Advanced → Log.')
-        pack = None   # 0.2.1 release: no HD texture pack; what prepare_game did with the HD texture pack (no new look at the folder here)
+        pack = None   # release: no HD texture pack; what prepare_game did with the HD texture pack (no new look at the folder here)
         if pack == 'on':
             msg += ' ' + tr('HD texture pack on.')
         elif pack == 'missing':
@@ -2512,8 +2524,10 @@ class Launcher(Look):
             return
         self.take_ingame()           # also when the game stopped with an error (the messages below follow)
         if (code & 0xFFFFFFFF) == 0xC000001D:   # STATUS_ILLEGAL_INSTRUCTION: the CPU has no AVX2/FMA (the exe needs them)
-            self.refresh_status(tr('Your processor is not supported (no AVX2).'))
-            if self.messagebox.askyesno(APP_NAME, tr(AVX2_MESSAGE, code=code)):
+            ran_sse = Path(play_exe(self.s)).stem.endswith('.sse')
+            self.refresh_status(tr('Your processor is not supported (no AVX2).') if not ran_sse else
+                                tr('The game stopped on an instruction this processor does not have.'))
+            if self.messagebox.askyesno(APP_NAME, tr(AVX2_SSE_MESSAGE if ran_sse else AVX2_MESSAGE, code=code)):
                 self.open_path(self.log_path())
             return
         gpu = unsupported_gpu(self.log_path())

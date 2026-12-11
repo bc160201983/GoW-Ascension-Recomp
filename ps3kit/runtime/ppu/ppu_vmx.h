@@ -295,7 +295,10 @@ VMX_INL void vmx_vnmsubfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_A
  * NaNs -- with NJ on and off). The loop's byte-at-a-time loads and stores were
  * most of its cost: ~4% of God of War: Ascension's main thread. PPU_VMX_SCALAR:
  * the loop everywhere. */
-#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
+/* noavx2 (PS3_NO_AVX2, host/noavx2): the SSE helpers and the forms below need
+ * SSE4.1 only; vmaddfp/vnmsubfp without FMA use the exact emulation further
+ * down. Without PS3_NO_AVX2 the conditions are the ones they always were. */
+#if (defined(__FMA__) || defined(PS3_NO_AVX2)) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 #include <immintrin.h>
 VMX_INL __m128i vmx__bswap4(__m128i v)
 { return _mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)); }
@@ -316,6 +319,8 @@ VMX_INL __m128 vmx__load4(const void* p, uint32_t vscr)
 { return _mm_castsi128_ps(vmx__flush4(vmx__bswap4(_mm_loadu_si128((const __m128i*)p)), vscr)); }
 VMX_INL void vmx__store4(void* p, __m128 r, uint32_t vscr)
 { _mm_storeu_si128((__m128i*)p, vmx__bswap4(vmx__flush4(vmx__fix4(_mm_castps_si128(r)), vscr))); }
+#endif
+#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
 {   /* a * c + b */
     vmx__store4(d_, _mm_fmadd_ps(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)), vscr);
@@ -324,6 +329,49 @@ VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
 {   /* -(a * c - b), as -fmaf(x, z, -y) */
     vmx__store4(d_, _mm_xor_ps(_mm_fmsub_ps(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)),
                                _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))), vscr);
+}
+#elif defined(PS3_NO_AVX2) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR) && !defined(PPU_VMX_NO_FMA_EMU)
+/* No FMA (the noavx2 fallback exe, host/noavx2): the fused single multiply-add
+ * in double. The product of two floats is exact in double; the sum is rounded
+ * to odd (round to nearest, then the TwoSum error says whether it was inexact,
+ * and an inexact even result moves one ulp toward the exact value), and a
+ * round-to-odd double (53 >= 24 + 2 bits) rounds to float exactly as one
+ * rounding of the exact a * c + b would: the same bits as fmaf / vfmadd
+ * (checked against _mm_fmadd_ps, host/noavx2/tools/fmaemu_test.c). Inf/NaN
+ * sums are left as they are (vmx__fix4 makes every NaN the default QNaN). */
+VMX_INL __m128d vmx__fma_odd2(__m128d a, __m128d c, __m128d b)
+{
+    const __m128d p = _mm_mul_pd(a, c);
+    const __m128d s = _mm_add_pd(p, b);
+    const __m128d bb = _mm_sub_pd(s, p);
+    const __m128d e = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(b, bb));
+    const __m128i si = _mm_castpd_si128(s);
+    const __m128i even = _mm_cmpeq_epi64(_mm_and_si128(si, _mm_set1_epi64x(1)), _mm_setzero_si128());
+    const __m128d absmask = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+    const __m128d fin = _mm_cmplt_pd(_mm_and_pd(s, absmask), _mm_set1_pd(__builtin_inf()));
+    const __m128d inexact = _mm_and_pd(_mm_cmpneq_pd(e, _mm_setzero_pd()), _mm_cmpord_pd(e, e));
+    const __m128i adj = _mm_and_si128(even, _mm_castpd_si128(_mm_and_pd(fin, inexact)));
+    /* +1 in the integer form when e has the sign of s (magnitude up), else -1 */
+    const __m128i opp = _mm_srai_epi32(_mm_shuffle_epi32(_mm_castpd_si128(_mm_xor_pd(e, s)), 0xF5), 31);
+    const __m128i delta = _mm_or_si128(opp, _mm_set1_epi64x(1));   /* -1 or +1 */
+    return _mm_castsi128_pd(_mm_add_epi64(si, _mm_and_si128(adj, delta)));
+}
+VMX_INL __m128 vmx__fmadd4_emu(__m128 a, __m128 c, __m128 b)
+{
+    const __m128d lo = vmx__fma_odd2(_mm_cvtps_pd(a), _mm_cvtps_pd(c), _mm_cvtps_pd(b));
+    const __m128d hi = vmx__fma_odd2(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(c, c)),
+                                     _mm_cvtps_pd(_mm_movehl_ps(b, b)));
+    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
+}
+VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
+{   /* a * c + b */
+    vmx__store4(d_, vmx__fmadd4_emu(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)), vscr);
+}
+VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
+{   /* -(a * c - b), as -fmaf(x, z, -y) */
+    const __m128 sg = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
+    vmx__store4(d_, _mm_xor_ps(vmx__fmadd4_emu(vmx__load4(a_, vscr), vmx__load4(c_, vscr),
+                                               _mm_xor_ps(vmx__load4(b_, vscr), sg)), sg), vscr);
 }
 #else
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx_vmaddfp_ref(d_, a_, b_, c_, vscr); }
@@ -398,7 +446,7 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
  * a NaN as in C. Checked bit for bit against the loops (the _ref forms) on
  * random and special values with NJ on and off. vaddfp alone was ~1.5% of God
  * of War: Ascension's main thread as a byte loop. PPU_VMX_SCALAR: the loops. */
-#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
+#if (defined(__FMA__) || defined(PS3_NO_AVX2)) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 VMX_INL __m128i vmx__ld4(const void* p) { return vmx__bswap4(_mm_loadu_si128((const __m128i*)p)); }
 VMX_INL void vmx__st4(void* p, __m128i v) { _mm_storeu_si128((__m128i*)p, vmx__bswap4(v)); }
 VMX_INL __m128i vmx__isnan4(__m128i v)

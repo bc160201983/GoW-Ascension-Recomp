@@ -25,13 +25,13 @@ anyone can run (no Sony servers): see [Online multiplayer](#online-multiplayer).
 
 ## Download (ready to play)
 
-The [Releases](../../releases/latest) page has **GodOfWarAscension-0.2.1-windows.zip**: extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
+The [Releases](../../releases/latest) page has **GodOfWarAscension-0.2.2-windows.zip**: extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
 
 The ready-made build includes the hand-written native SPU code, so it is faster in heavy fights than a build made from this source alone.
 
 ## What has been fixed so far
 
-Highlights from 0.1.0 (2026-10-30) to 0.2.1. The full list is in [CHANGELOG.md](CHANGELOG.md).
+Highlights from 0.1.0 (2026-10-30) to 0.2.2. The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 **Speed**
 - More of the game runs as real PC code (SPU jobs rewritten natively): much faster on 4-8 core CPUs (0.1.12, 0.1.22).
@@ -62,6 +62,7 @@ Highlights from 0.1.0 (2026-10-30) to 0.2.1. The full list is in [CHANGELOG.md](
 - Saves: backups while you play, export and import, the autosave that went to the wrong folder (0.1.27), and saves carried over automatically when you install a new version in a new folder (0.1.30).
 - In-game settings menu (F1 or hold SELECT), trophies with a Trophies page in the launcher, 120 FPS and unlocked frame rate limits, saving in long sessions fixed (0.2.0).
 - Online: private matches with Ready / Start (3 to 8 players), text chat, multiplayer tutorial skipped (0.2.1).
+- Xbox and keyboard button icons (also fight prompts and the rage meter), mouse cursor hidden over the game, numpad keys (0.2.2).
 - US disc support, game folder or .iso picked directly (no RPCS3 decrypting), FAT32 split files joined, cheats and patches with tick boxes, PT-BR translation mod, 1.04 sound mix, skip intro and story movies.
 
 ## Performance
@@ -110,7 +111,7 @@ The 4- and 6-core rows are this PC limited to fewer cores, which is faster than 
 - **The first visit to a new area can stutter briefly** while new shaders compile (much less with the NVIDIA setting).
 - **"Fewer shader stutters" is tested on NVIDIA only;** the game turns it off on AMD and Intel.
 - **AMD FSR frame generation runs the game at half your refresh rate:** below 120 Hz use Off or Anti-aliasing.
-- **Needs a CPU with AVX2** (no Intel Core 2nd/3rd gen, no AMD FX) and a DirectX 12 card with Shader Model 6 (old Intel HD 4000/4600 graphics usually cannot run it). The launcher says so when this is the reason.
+- **CPUs without AVX2** (Intel Core 2nd/3rd gen, AMD FX) run a second, slower build (AscensionRecomp.sse.exe, 0.2.2; needs SSE4.2). Needs a DirectX 12 card with Shader Model 6 (old Intel HD 4000/4600 graphics usually cannot run it). The launcher says so when this is the reason.
 - **Offline Multiplayer (experimental):** going back to the main MP lobby with the buttons does not always work; hold SELECT + START to quit.
 - **Online multiplayer:** players far apart (another continent) get high lag; players behind carrier-grade NAT always
   go through the server's relay. The host leaving a 3+ player match ends it (the game never finished host migration).

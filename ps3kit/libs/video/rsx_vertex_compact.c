@@ -25,6 +25,9 @@ __attribute__((target("xsave")))
 static int rsx_vtx_cpu_avx2_fma(void)
 {
     static int ok = -1;
+#ifdef PS3_NO_AVX2
+    return 0;   /* noavx2 fallback exe: never the AVX2 + FMA paths (host/noavx2) */
+#endif
     if (ok >= 0)
         return ok;
     unsigned a = 0, b = 0, c = 0, d = 0;

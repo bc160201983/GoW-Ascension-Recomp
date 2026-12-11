@@ -3601,6 +3601,9 @@ static inline void spu_frag_cmap_add(uint32_t w)
 static int spu_cpu_has_avx2(void)
 {
     int r = 0;
+#ifdef PS3_NO_AVX2
+    return 0;   /* noavx2 fallback exe */
+#endif
 #ifdef _MSC_VER
     int i[4];
     __cpuid(i, 0);

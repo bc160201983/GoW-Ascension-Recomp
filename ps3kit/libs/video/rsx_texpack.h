@@ -67,6 +67,14 @@ int rsx_texpack_owns(const void* gpu);
 void rsx_texpack_dump(uint64_t hash, int bc, const uint8_t* data, uint32_t w, uint32_t h,
                       uint32_t loc, uint32_t off, uint32_t frame);
 
+/* LD_TEX_PACK_ALT=<dir> (2026-12-10): second pictures for some pack textures (keyboard button icons).
+ * rsx_texpack_alt_count: how many (0: the switch is never needed). rsx_texpack_alt_set(1/0): show the second /
+ * the main pictures; every such texture already on the GPU is handed to fn with its new levels to be rewritten
+ * in place (fn returns 0 when the texture is not the same size, level count and format). */
+typedef int (*rsx_texpack_rewrite_fn)(void* gpu, const rsx_texpack_image* im);
+int rsx_texpack_alt_count(void);
+void rsx_texpack_alt_set(int want, uint64_t max_bytes, rsx_texpack_rewrite_fn fn);
+
 /* Log once: a texture kind that is never replaced. */
 void rsx_texpack_skip_note(const char* why, uint32_t base_fmt);
 

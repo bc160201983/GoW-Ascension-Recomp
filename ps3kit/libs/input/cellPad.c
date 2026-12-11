@@ -287,6 +287,26 @@ static void pad_keymap_load(void)
 /* Text chat (2026-12-02, rsx_ingame_menu.h): 1 while the player types a chat line (and until the keys that ended it
  * are let go). The keyboard then gives the game a released pad; controllers are not touched. */
 volatile long g_pad_kb_block;
+/* 1: the keyboard was the last input, 0: a controller, -1: no input yet (set in pad_merge_port0; read by the
+ * renderer for the keyboard button icons, LD_TEX_PACK_ALT). */
+volatile long g_pad_last_kb = -1;
+/* Numpad keys held, bit n = Num n, kept by the game window from its key messages' scan codes (rsx_host_window.h
+ * rsx_host_window_numpad, GitHub #27): with NumLock off GetAsyncKeyState sees Num1 as VK_END and so on. */
+volatile long g_pad_numpad_held;
+
+/* A bound key down now. Num0..Num9 also count when NumLock is off: the window saw that numpad key go down (its
+ * scan code, so the real End / arrows / Home do not count) and the key Windows reports for it is still down. */
+static int pad_vk_down(int vk)
+{
+    if (GetAsyncKeyState(vk) & 0x8000) return 1;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        static const int nav[10] = { VK_INSERT, VK_END, VK_DOWN, VK_NEXT, VK_LEFT,
+                                     VK_CLEAR, VK_RIGHT, VK_HOME, VK_UP, VK_PRIOR };
+        const int n = vk - VK_NUMPAD0;
+        return (g_pad_numpad_held & (1L << n)) && (GetAsyncKeyState(nav[n]) & 0x8000);
+    }
+    return 0;
+}
 
 /* The keyboard as one pad, into *hs. Returns 0 (and a centred, released pad)
  * when no window of this process is in front, so a key held while alt-tabbing
@@ -305,7 +325,7 @@ static int pad_read_keyboard(PadHostState* hs)
     if (s_keymap_on) {
         for (int c = 0; c < PAD_NCTL; c++)
             for (int k = 0; k < 4 && s_keymap[c][k]; k++)
-                if (GetAsyncKeyState(s_keymap[c][k]) & 0x8000) {
+                if (pad_vk_down(s_keymap[c][k])) {
                     if (s_pad_ctl[c].stick) dir[s_pad_ctl[c].stick][s_pad_ctl[c].dir] = 1;
                     else btns |= s_pad_ctl[c].btn;
                 }
@@ -377,6 +397,24 @@ static void pad_merge_port0(const PadHostState* kb, int kb_on)
 #undef PAD_MAXU8
     }
     m.connected = 1;   /* the keyboard is always there, as before */
+    {   /* g_pad_last_kb (2026-12-10, button icons: LD_TEX_PACK_ALT): 1 = the keyboard was used last, 0 = a controller.
+         * Before any input: the keyboard when no controller is connected. Small stick drift does not count. */
+        extern volatile long g_pad_last_kb;
+        const int kb_act = kb_on && (kb->buttons || kb->analog_lx != 128 || kb->analog_ly != 128 ||
+                                     kb->analog_rx != 128 || kb->analog_ry != 128);
+        int pad_act = 0, pads = 0;
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+            const PadHostState* s = &s_host_state[i];
+            if (!s->connected) continue;
+            pads++;
+            if (s->buttons || abs((int)s->analog_lx - 128) > 64 || abs((int)s->analog_ly - 128) > 64 ||
+                abs((int)s->analog_rx - 128) > 64 || abs((int)s->analog_ry - 128) > 64 ||
+                s->trigger_l2 > 96 || s->trigger_r2 > 96) pad_act = 1;
+        }
+        if (kb_act && !pad_act) g_pad_last_kb = 1;
+        else if (pad_act && !kb_act) g_pad_last_kb = 0;
+        else if (g_pad_last_kb < 0) g_pad_last_kb = pads ? 0 : 1;
+    }
     s_host_state[0] = m;
     for (int i = 1; i < PAD_MAX_HOST_PORTS; i++) s_host_state[i].connected = 0;
 }

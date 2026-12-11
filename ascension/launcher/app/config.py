@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-VERSION = '0.2.1'   # the port release (BilalReloaded); was the launcher's own 0.2
+VERSION = '0.2.2'   # the port release (BilalReloaded); was the launcher's own 0.2
 APP_NAME = 'God of War: Ascension'
 GAME_ID = 'BCES01741'      # the European disc the port is built from
 US_ID = 'BCUS98232'        # the US disc: the same program 16 bytes on (app/us_eboot.py converts its EBOOT)
@@ -151,11 +151,11 @@ SHORT_LABELS = {
     'scale_filter': [('linear', 'Smooth'), ('nearest', 'Sharp'), ('fsr', 'FSR 1')],
 }
 # Home's "New in" line: three short items of this release.
-NEWS = ('Fix: crash at start on some Intel GPUs',
-        'Private party: Ready / Start, 3 players',
-        'Text chat online',
-        'Online: skip the multiplayer tutorial',
-        'Floor squares and Delphi sky fixed')
+NEWS = ('Xbox and keyboard button icons',
+        'Fight prompts and rage meter labels',
+        'Mouse cursor hidden in game',
+        'Numpad keys fixed',
+        'Older CPUs without AVX2 (slower)')
 
 # Video. The renderer: RPCS3's RSX (ps3recomp gpu/, a build with
 # -DASCENSION_RPCS3_RSX=ON) or live draw. On macOS, Vulkan is MoltenVK and
@@ -254,6 +254,9 @@ TK_KEYS = {
     'Insert': 'Insert', 'Delete': 'Delete', 'Home': 'Home', 'End': 'End', 'Prior': 'PageUp',
     'Next': 'PageDown', 'Caps_Lock': 'CapsLock',
     **{f'KP_{i}': f'Num{i}' for i in range(10)}, **{f'F{i}': f'F{i}' for i in range(1, 13)},
+    # NumLock off: Tk names the keypad keys by their second meaning; they are still Num0..Num9 to the game.
+    'KP_Insert': 'Num0', 'KP_End': 'Num1', 'KP_Down': 'Num2', 'KP_Next': 'Num3', 'KP_Left': 'Num4',
+    'KP_Begin': 'Num5', 'KP_Clear': 'Num5', 'Clear': 'Num5', 'KP_Right': 'Num6', 'KP_Home': 'Num7', 'KP_Up': 'Num8', 'KP_Prior': 'Num9',
 }
 KEY_LABELS = {
     'Space': 'Space', 'Escape': 'Esc', 'Up': '↑', 'Down': '↓', 'Left': '←', 'Right': '→',
@@ -338,6 +341,8 @@ DEFAULTS = {
     # HD texture pack (2026-11-24, app/texpack.py): LD_TEX_PACK + LD_TEX_PACK_MB + LD_TEX_PACK_PRELOAD, only for a
     # build that reads packs. texpack_dir: the pack's folder (where it is, or gamedata\texpacks\<name>); '' = none.
     'texpack_dir': '', 'texpack_on': '0',
+    'xbox_icons': '0',   # '1': the game's button icons drawn as Xbox buttons (launcher/button-icons/xbox, app/button_icons.py; 2026-12-10)
+    'keyboard_icons': '1',   # '1': after keyboard use the game shows the bound keys instead of pad buttons (app/button_icons.py; 2026-12-10)
     'cpu_limit': '0',  # PS3_CPU_LIMIT: testing only, run on fewer cores (0 = all)
     'game_window': 'own', 'hide_while_playing': '0',
     'backup_saves': '1', 'music': '1', 'extra_env': '', 'ui_language': 'auto',

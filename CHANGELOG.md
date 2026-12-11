@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.2 (beta), 2026-12-11
+
+### Button icons
+- **Xbox button icons:** the game can show Xbox buttons (A, B, X, Y, LB, RB, LT, RT, sticks, View, Menu) instead of
+  the PlayStation ones. Tick **Xbox button icons** on the launcher's Controls page.
+- **Keyboard key icons:** when you play with the keyboard and mouse, the game shows the keys you bound instead of
+  controller buttons. It switches back as soon as you touch a controller. On by default (**Keyboard key icons**).
+- **Fight prompts** (the gold buttons in fights and quick-time events) and the orange button stones now follow your
+  choice too.
+- **Rage meter:** the L3 / R3 labels under the rage meter now follow what you play with (for example LS / RS, or
+  your key on the keyboard).
+
+### Fixes
+- **Mouse cursor** is hidden while it is over the game. It comes back over the window border, outside the window,
+  and when the in-game menu (F1) or chat is open.
+- **Numpad keys:** keys like Num1, Num4 and Num7 now work in the game, with NumLock on or off. You can also set them
+  with NumLock off on the Controls page.
+- **GitHub link** in the launcher opens this project again.
+
+### Older processors (no AVX2)
+The game now also runs on processors without AVX2, for example Intel Core 2nd and 3rd generation (Sandy Bridge,
+Ivy Bridge) and AMD FX. The launcher starts the second build, **AscensionRecomp.sse.exe**, by itself on such a PC.
+It is **slower**: on our AVX2 PC it ran a heavy fight at about 22 fps where the normal build runs about 60. It needs
+SSE4.2 (Intel Core 1st gen / AMD FX or newer). Checked in Intel's CPU emulator (as a Sandy Bridge CPU) up to the main menu, but not yet on a real older
+processor: please tell us how it runs.
+
+### Known issues
+- Voice chat is still not in this release (hidden in the menus).
+- With Xbox or keyboard icons, the A and Y letters on the orange button stones show turned sideways (B and X are fine).
+  A fix is coming in the next update.
+- After Continue in the first Megaera fight, Kratos may appear without his head and wrist chains; a new game is fine.
+
 ## 0.2.1 (beta), 2026-12-03
 
 ### Fix: crash at start on some GPUs (Intel)

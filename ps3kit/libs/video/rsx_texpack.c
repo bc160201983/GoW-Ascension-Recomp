@@ -36,9 +36,30 @@ typedef uint64_t u64;
 /* ------------------------------------------------------------------ setup */
 
 static int  s_dump_on, s_pack_on, s_any;
-static char s_dump_dir[MAX_PATH], s_pack_dir[MAX_PATH];
+static char s_dump_dir[MAX_PATH], s_pack_dir[4 * MAX_PATH];   /* s_pack_dir: LD_TEX_PACK as given (for the log) */
+#define TP_MAX_DIRS 4
+static char s_pack_dirs[TP_MAX_DIRS][MAX_PATH]; static u32 s_pack_ndirs;   /* LD_TEX_PACK="<dir>|<dir>": the first wins */
+static u8*  s_index_dir;                    /* per index entry: which of s_pack_dirs */
+typedef struct { u64 h; u32 dir; } idx_ent;
+static int cmp_ent(const void* a, const void* b)
+{
+    const idx_ent *x = (const idx_ent*)a, *y = (const idx_ent*)b;
+    if (x->h != y->h) return x->h < y->h ? -1 : 1;
+    return x->dir < y->dir ? -1 : x->dir > y->dir;   /* an earlier folder of LD_TEX_PACK wins */
+}
 static u64* s_index; static u32 s_index_n;   /* sorted hashes of <pack>\<hash>.png */
 static u64  s_cache_budget = 1024ull << 20;
+/* LD_TEX_PACK_ALT=<dir> (2026-12-10): second pictures (<hash>.png, the same size as the main pack's file) for
+ * some of the pack's textures: the keyboard keys for the button icons. They are shown while s_alt_cur is 1
+ * (rsx_texpack_alt_poll: the keyboard was used last); a switch rewrites the GPU textures in place. */
+static char s_alt_dir[MAX_PATH]; static u64* s_alt; static u32 s_alt_n; static int s_alt_cur;
+static int alt_has(u64 h)
+{
+    u32 lo = 0, hi = s_alt_n;
+    while (lo < hi) { const u32 m = (lo + hi) / 2; if (s_alt[m] < h) lo = m + 1; else hi = m; }
+    return lo < s_alt_n && s_alt[lo] == h;
+}
+static int cmp_u64a(const void* a, const void* b) { const u64 x = *(const u64*)a, y = *(const u64*)b; return x < y ? -1 : x > y; }
 static CRITICAL_SECTION s_lock;
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 
@@ -55,13 +76,8 @@ static int hex16(const char* s, u64* out)
     *out = v;
     return 1;
 }
-static int cmp_u64(const void* a, const void* b)
-{
-    const u64 x = *(const u64*)a, y = *(const u64*)b;
-    return x < y ? -1 : x > y;
-}
-
 static void preload_start(void);
+static int index_pos(u64 h);
 static BOOL CALLBACK tp_init(PINIT_ONCE o, PVOID p, PVOID* c)
 {
     (void)o; (void)p; (void)c;
@@ -78,29 +94,72 @@ static BOOL CALLBACK tp_init(PINIT_ONCE o, PVOID p, PVOID* c)
     e = getenv("LD_TEX_PACK");
     if (e && *e) {
         snprintf(s_pack_dir, sizeof s_pack_dir, "%s", e);
-        char pat[MAX_PATH]; WIN32_FIND_DATAA fd; u32 cap = 0;
-        snprintf(pat, sizeof pat, "%s\\*.png", s_pack_dir);
+        char pat[MAX_PATH]; WIN32_FIND_DATAA fd; u32 cap = 0, ne = 0;
+        idx_ent* ent = NULL;
+        {   /* LD_TEX_PACK="<dir>" or "<dir>|<dir>|...": several packs, the first folder wins for a texture in two */
+            const char* q = s_pack_dir;
+            while (*q && s_pack_ndirs < TP_MAX_DIRS) {
+                const char* bar = strchr(q, '|');
+                const size_t len = bar ? (size_t)(bar - q) : strlen(q);
+                if (len && len < MAX_PATH) { memcpy(s_pack_dirs[s_pack_ndirs], q, len); s_pack_dirs[s_pack_ndirs][len] = 0; s_pack_ndirs++; }
+                if (!bar) break;
+                q = bar + 1;
+            }
+        }
+        for (u32 di = 0; di < s_pack_ndirs; di++) {
+        snprintf(pat, sizeof pat, "%s\\*.png", s_pack_dirs[di]);
         HANDLE fh = FindFirstFileA(pat, &fd);
         if (fh != INVALID_HANDLE_VALUE) {
             do {   /* <16 hex>.png */
                 u64 h;
                 if (strlen(fd.cFileName) == 20 && _stricmp(fd.cFileName + 16, ".png") == 0 && hex16(fd.cFileName, &h)) {
-                    if (s_index_n == cap) {
+                    if (ne == cap) {
                         cap = cap ? cap * 2 : 256;
-                        u64* n = (u64*)realloc(s_index, cap * sizeof(u64));
+                        idx_ent* n = (idx_ent*)realloc(ent, cap * sizeof(idx_ent));
                         if (!n) break;
-                        s_index = n;
+                        ent = n;
                     }
-                    s_index[s_index_n++] = h;
+                    ent[ne].h = h; ent[ne].dir = di; ne++;
                 }
             } while (FindNextFileA(fh, &fd));
             FindClose(fh);
         }
-        if (s_index_n) qsort(s_index, s_index_n, sizeof(u64), cmp_u64);
+        }
+        if (ne) {
+            qsort(ent, ne, sizeof(idx_ent), cmp_ent);
+            s_index = (u64*)malloc(ne * sizeof(u64));
+            s_index_dir = (u8*)malloc(ne);
+            if (s_index && s_index_dir)
+                for (u32 i = 0; i < ne; i++) {
+                    if (s_index_n && s_index[s_index_n - 1] == ent[i].h) continue;   /* a later folder's copy */
+                    s_index[s_index_n] = ent[i].h; s_index_dir[s_index_n] = (u8)ent[i].dir; s_index_n++;
+                }
+        }
+        free(ent);
         s_pack_on = s_index_n > 0;
         if (s_pack_on) preload_start();
-        fprintf(stderr, "[tex-pack] %u files indexed in %s (memory for decoded files %llu MB)%c", s_index_n,
-                s_pack_dir, (unsigned long long)(s_cache_budget >> 20), 10);
+        fprintf(stderr, "[tex-pack] %u files indexed in %s (%u folder(s); memory for decoded files %llu MB)%c", s_index_n,
+                s_pack_dir, s_pack_ndirs, (unsigned long long)(s_cache_budget >> 20), 10);
+        e = getenv("LD_TEX_PACK_ALT");
+        if (e && *e && s_index_n) {   /* only hashes the main pack also has: those textures are the pack's own */
+            snprintf(s_alt_dir, sizeof s_alt_dir, "%s", e);
+            snprintf(pat, sizeof pat, "%s\\*.png", s_alt_dir);
+            u32 acap = 0, skipped = 0;
+            HANDLE ah = FindFirstFileA(pat, &fd);
+            if (ah != INVALID_HANDLE_VALUE) {
+                do {
+                    u64 h;
+                    if (strlen(fd.cFileName) != 20 || _stricmp(fd.cFileName + 16, ".png") != 0 || !hex16(fd.cFileName, &h)) continue;
+                    if (index_pos(h) < 0) { skipped++; continue; }
+                    if (s_alt_n == acap) { acap = acap ? acap * 2 : 32; u64* n = (u64*)realloc(s_alt, acap * sizeof(u64)); if (!n) break; s_alt = n; }
+                    s_alt[s_alt_n++] = h;
+                } while (FindNextFileA(ah, &fd));
+                FindClose(ah);
+            }
+            if (s_alt_n) qsort(s_alt, s_alt_n, sizeof(u64), cmp_u64a);
+            fprintf(stderr, "[tex-pack] second pictures (shown after keyboard use): %u in %s (%u not in the pack, unused)%c",
+                    s_alt_n, s_alt_dir, skipped, 10);
+        }
     }
     s_any = s_dump_on || s_pack_on;
     return TRUE;
@@ -414,10 +473,14 @@ static int chain_build(chain_t* ch, const u8* top, u32 w, u32 h)
     ch->mem = mem; ch->w = w; ch->h = h; ch->n = n; ch->bytes = total;
     return 1;
 }
+static int index_pos(u64 h);
 static const char* chain_load(u64 hash, chain_t* ch)
 {
+    const int ip = index_pos(hash);
+    const int alt = s_alt_cur && alt_has(hash);   /* LD_TEX_PACK_ALT: the second picture */
+    const char* dir = alt ? s_alt_dir : ip >= 0 && s_index_dir ? s_pack_dirs[s_index_dir[ip]] : s_pack_dirs[0];
     char fn[MAX_PATH];
-    snprintf(fn, sizeof fn, "%s\\%016llx.png", s_pack_dir, (unsigned long long)hash);
+    snprintf(fn, sizeof fn, "%s\\%016llx.png", dir, (unsigned long long)hash);
     int w = 0, h = 0, comp = 0;
     u8* px = stbi_load(fn, &w, &h, &comp, 4);
     if (!px) return "cannot read the PNG";
@@ -556,6 +619,28 @@ static void cache_drop(cache_t* c)
     memset(c, 0, sizeof *c);
 }
 
+/* LD_TEX_PACK_ALT (0.2.2 release, RGBA8 chain): the levels to upload into *img, chosen exactly as
+ * rsx_texpack_find does (the original's count plus one per halving down to its size; top levels left out until
+ * the chain fits max_bytes). Returns how many top levels were left out. */
+static u32 chain_pick(const chain_t* ch, u32 orig_w, u32 orig_h, u32 orig_mips, u64 max_bytes, rsx_texpack_image* img)
+{
+    u32 k = 0;
+    while ((ch->w >> k) > orig_w || (ch->h >> k) > orig_h) k++;
+    u32 n = (orig_mips ? orig_mips : 1) + k;
+    if (n > ch->n) n = ch->n;
+    u32 first = 0, lw, lh; u64 off, t = 0;
+    for (u32 i = 0; i < n; i++) { chain_level(ch->w, ch->h, i, &lw, &lh, &off); t += (((u64)lw * 4 + 255) & ~255ull) * lh + 512; }
+    while (first + 1 < n && t > max_bytes) {
+        chain_level(ch->w, ch->h, first, &lw, &lh, &off); t -= (((u64)lw * 4 + 255) & ~255ull) * lh + 512; first++;
+    }
+    img->n = n - first;
+    for (u32 i = first; i < n; i++) {
+        chain_level(ch->w, ch->h, i, &lw, &lh, &off);
+        img->w[i - first] = lw; img->h[i - first] = lh; img->data[i - first] = ch->mem + off;
+    }
+    return first;
+}
+
 int rsx_texpack_find(u64 hash, u32 orig_w, u32 orig_h, u32 orig_mips, int same_size_only, u64 max_bytes,
                      const rsx_texpack_image** out, void** gpu, rsx_texpack_ref_fn ref)
 {
@@ -591,11 +676,21 @@ int rsx_texpack_find(u64 hash, u32 orig_w, u32 orig_h, u32 orig_mips, int same_s
         s_pre_state[ip] = 4;
         LeaveCriticalSection(&s_lock);
     }
+    if (from_pre && alt_has(hash)) { free(ch.mem); memset(&ch, 0, sizeof ch); from_pre = 0; }   /* may be the other picture */
     const char* why = from_pre ? NULL : chain_load(hash, &ch);
     if (from_pre) s_st.pre_used++; else s_st.png_sync++;
     if (free_slot == CACHE_N) {   /* full probe window: the least recently used one in it goes */
         u32 best = slot;
         for (u32 p = 1; p < 64; p++) if (s_cache[(slot + p) & (CACHE_N - 1)].use < s_cache[best].use) best = (slot + p) & (CACHE_N - 1);
+        if (s_alt_n && s_cache[best].gpu && alt_has(s_cache[best].hash)) {   /* LD_TEX_PACK_ALT: keep those (a switch rewrites them) */
+            u32 b2 = CACHE_N;
+            for (u32 p = 0; p < 64; p++) {
+                const u32 q = (slot + p) & (CACHE_N - 1);
+                if (s_cache[q].gpu && alt_has(s_cache[q].hash)) continue;
+                if (b2 == CACHE_N || s_cache[q].use < s_cache[b2].use) b2 = q;
+            }
+            if (b2 != CACHE_N) best = b2;
+        }
         cache_drop(&s_cache[best]);
         free_slot = best;
     }
@@ -654,6 +749,33 @@ int rsx_texpack_find(u64 hash, u32 orig_w, u32 orig_h, u32 orig_mips, int same_s
     }
     *out = &c->img;
     return 1;
+}
+
+int rsx_texpack_alt_count(void) { tp_setup(); return (int)s_alt_n; }
+
+void rsx_texpack_alt_set(int want, u64 max_bytes, rsx_texpack_rewrite_fn fn)
+{
+    tp_setup();
+    if (!s_alt_n || !fn) return;
+    want = want ? 1 : 0;
+    if (want == s_alt_cur) return;
+    s_alt_cur = want;
+    u32 done = 0, dropped = 0, bad = 0;
+    for (u32 i = 0; i < CACHE_N; i++) {
+        cache_t* c = &s_cache[i];
+        if (!c->hash || c->failed || !alt_has(c->hash)) continue;
+        if (!c->gpu) { cache_drop(c); dropped++; continue; }   /* not on the GPU yet: read again at its next use */
+        chain_t ch = {0};
+        rsx_texpack_image im;
+        const char* why = chain_load(c->hash, &ch);
+        if (!why) { chain_pick(&ch, c->orig_w, c->orig_h, c->orig_mips, max_bytes, &im);
+                    if (!fn(c->gpu, &im)) why = "not the same size, levels or format as the other picture"; }
+        free(ch.mem);
+        if (why) { bad++; fprintf(stderr, "[tex-pack] %016llx: second picture NOT shown: %s%c", (unsigned long long)c->hash, why, 10); }
+        else done++;
+    }
+    fprintf(stderr, "[tex-pack] %s pictures now (%u textures rewritten, %u to read again, %u failed)%c",
+            want ? "keyboard (second)" : "controller (main)", done, dropped, bad, 10);
 }
 
 void rsx_texpack_keep(u64 hash, u32 orig_w, u32 orig_h, u32 orig_mips, void* gpu)

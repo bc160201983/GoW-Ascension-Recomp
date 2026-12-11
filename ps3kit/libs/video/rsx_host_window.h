@@ -199,11 +199,56 @@ __declspec(selectany) volatile long g_rsx_chat_typing;
 __declspec(selectany) volatile long g_rsx_chat_q_w, g_rsx_chat_q_r;
 __declspec(selectany) volatile unsigned short g_rsx_chat_q[64];
 
+/* The in-game settings menu (rsx_ingame_menu.h) owns Esc while its panel is open (and while a chat line is typed). */
+__declspec(selectany) volatile long g_rsx_menu_owns_esc;
+
+/* PS3_HIDE_CURSOR (default on; =0 off, GitHub #20): the mouse pointer is hidden while it is over the game's picture
+ * and the game window is in front. It shows over the title bar and borders, outside the window, while the game is
+ * in the background, and while the in-game menu or a chat line is open. Only on WM_SETCURSOR (the pointer moved or
+ * a button was pressed over the window), so it never touches the ShowCursor count. */
+static int rsx_host_window_hide_cursor(HWND hwnd, LPARAM lp)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_HIDE_CURSOR"); on = !(e && e[0] == '0'); }
+    if (!on || LOWORD(lp) != HTCLIENT || g_rsx_menu_owns_esc) return 0;
+    if (GetForegroundWindow() != GetAncestor(hwnd, GA_ROOT)) return 0;
+    SetCursor(NULL);
+    return 1;
+}
+
+/* Numpad keys held, bit n = Num n (GitHub #27). cellPad.c reads keys with GetAsyncKeyState, which with NumLock off
+ * sees Num1 as VK_END, Num8 as VK_UP and so on, so a Num1 binding never fired. The key's scan code (0x47-0x53, not
+ * extended) says it is the numpad one whatever NumLock is: the real arrows, Home, End... are extended and do not
+ * count. Defined in cellPad.c (like g_pad_last_kb). */
+extern volatile long g_pad_numpad_held;
+static void rsx_host_window_numpad(UINT msg, LPARAM lp)
+{
+    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !lp) || (msg == WM_ACTIVATE && LOWORD(lp) == WA_INACTIVE)) {
+        g_pad_numpad_held = 0;
+        return;
+    }
+    if (msg != WM_KEYDOWN && msg != WM_KEYUP && msg != WM_SYSKEYDOWN && msg != WM_SYSKEYUP) return;
+    if (lp & (1 << 24)) return;   /* extended: the real arrows / Home / End / Insert / PageUp / PageDown */
+    int n;
+    switch ((lp >> 16) & 0xFF) {
+    case 0x52: n = 0; break; case 0x4F: n = 1; break; case 0x50: n = 2; break; case 0x51: n = 3; break;
+    case 0x4B: n = 4; break; case 0x4C: n = 5; break; case 0x4D: n = 6; break; case 0x47: n = 7; break;
+    case 0x48: n = 8; break; case 0x49: n = 9; break;
+    default: return;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) InterlockedOr(&g_pad_numpad_held, 1L << n);
+    else InterlockedAnd(&g_pad_numpad_held, ~(1L << n));
+}
+
 /* The window messages handled here: F11 / Alt+Enter, and a click that gives
  * an embedded window the keyboard. Returns 1 when the message is consumed. */
 static int rsx_host_window_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    rsx_host_window_numpad(msg, lp);
     switch (msg) {
+    case WM_SETCURSOR:
+        if ((HWND)wp == hwnd && rsx_host_window_hide_cursor(hwnd, lp)) return 1;
+        break;
     case WM_CHAR:
         if (g_rsx_chat_typing) {
             if (g_rsx_chat_q_w - g_rsx_chat_q_r < 64) {
@@ -230,8 +275,8 @@ static int rsx_host_window_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* The in-game settings menu (rsx_ingame_menu.h) owns Esc while its panel is open: Esc closes the panel, never the
- * game (the flag stays up for a few frames after closing, for an Esc still in the message queue). */
-__declspec(selectany) volatile long g_rsx_menu_owns_esc;
+ * game (the flag stays up for a few frames after closing, for an Esc still in the message queue; g_rsx_menu_owns_esc
+ * is defined above). */
 static int rsx_host_window_esc_quits(void)
 {
     if (g_rsx_menu_owns_esc) return 0;
