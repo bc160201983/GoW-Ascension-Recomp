@@ -12,11 +12,11 @@ from pathlib import Path
 from . import assets as artwork
 from . import patches as rpcs3
 from .config import (ANISO_LEVELS, APP_NAME, ASPECTS, CONFIG_FILE, CONTROL_GROUPS, CPU_LIMITS, DEADZONES,
-    DEFAULTS, DISPLAY_MODES, ENTER_BUTTONS, FPS_CAPS, FPS_LIMIT, GAME_ID, GAME_WINDOWS, HERE, KEY_PRESETS, LOG_DIR, MAC,
+    DEFAULTS, DISPLAY_MODES, ENTER_BUTTONS, FPS_CAPS, FPS_LIMIT, GAME_ID, GAME_WINDOWS, HERE, ICON_STYLES, KEY_PRESETS, LOG_DIR, MAC,
     MP_MODES, mp_map_choices,
     ON_OFF, PAD_BUTTONS, PAD_CONTROLS, PAD_DEFAULTS, PRESETS, RENDERERS, RENDER_SCALES, ROOT, SCALE_FILTERS, SHARPEN_LEVELS, FSR_MODES, SHOT, VIBRANCE_LEVELS,
     TK_KEYS, VERSION, VOICE_CHAT_SHOWN, VOICE_KEYS, VOICE_LANGUAGES, VOICE_MODES, VOICE_VOLUMES, VSYNC_MODES, WINDOWS, WINDOW_SIZES, asset, fps_limit, fps_unlocked, key_label,
-    load_settings, merge_ingame,
+    load_settings, merge_ingame, physical_cores,
     save_settings)
 from .game import (online_on, title_id as game_title_id, online_dropped_patches, play_exe, installed_exe, lan_discover, start_lan_server, stop_lan_server, lan_server_running, take_discord_join, all_mods, backup_list, close_gently, disc_info, disc_problem, disc_ps3_game, game_running, icon_file,
     gigabytes, local_number, join_check, join_split, language_fallback, language_options, missing, prebuild_mods, prepare_game, release_disc, restore_saves, runtime_switches,
@@ -28,7 +28,7 @@ from .music import Music
 from .native import mac_dock, register_font
 from . import social
 from . import updater
-texpack = None   # release: no HD texture pack
+from . import texpack
 from . import button_icons
 from . import widgets as W
 from .look import (ACCENT, ACCENT_HI, BG, CARD, GOLD, LINE, LOG_BG, LOG_FG, MUTED, OFF, PAGES, PANEL, TEXT, Look,
@@ -195,6 +195,7 @@ class Launcher(Look):
         root.after(300, self.tail_logs)
         if not SHOT:
             root.after(600, self.first_run_artwork)
+            root.after(900, self.check_shaders_startup)
         if self.first_start and not missing(self.s, split_ok=True):
             self.refresh_status(tr('Welcome! Check the settings on each page, then press PLAY.'))
         if not SHOT:
@@ -685,10 +686,10 @@ class Launcher(Look):
             self.check(f, 'pad_rumble', tr('Vibration'),
                        tr('Off: the controller never vibrates. Can help a wireless controller that stops '
                           'responding while it vibrates.'))
-        if button_icons.XBOX_ICONS.is_dir():   # 2026-12-10: a small texture pack (app/button_icons.py)
-            self.check(f, 'xbox_icons', tr('Xbox button icons'),
-                       tr('The game shows Xbox buttons (A, B, X, Y, LB, RB, LT, RT, sticks, View, Menu) instead '
-                          'of the PlayStation ones. Restart the game after changing it.'))
+        if button_icons.XBOX_ICONS.is_dir():   # 2026-12-10 / 2026-12-17: automatic PlayStation / Xbox button icons
+            self.row(f, tr('Controller button icons'), self.choice(f, 'xbox_icons', ICON_STYLES),
+                     tr('Automatic switches live between PlayStation and Xbox icons to match whichever controller '
+                        'you use (or detects at launch on older builds). Restart the game after changing it.'))
         if button_icons.XBOX_ICONS.is_dir():
             self.check(f, 'keyboard_icons', tr('Keyboard key icons'),
                        tr('When you play with the keyboard and mouse, the game shows the keys you bound below instead '
@@ -1867,14 +1868,20 @@ class Launcher(Look):
         self.check(f, 'check_updates', tr('Check for updates at start'),
                    tr('Asks GitHub for a newer release when the launcher opens. Nothing is downloaded '
                       'without asking; saves and settings are kept.'))
-        self.row(f, tr('GitHub token'), self.ttk.Entry(f, textvariable=self.var('update_token'), width=50, show='•'),
-                 tr('The repository is private: GitHub serves its releases only to an account with access. '
-                    'Paste a token with read access to it (github.com → Settings → Developer settings → '
-                    'Fine-grained tokens, Contents: Read-only), or sign in once with the GitHub CLI '
-                    '(gh auth login). The token is kept in settings.json on this PC.'))
+        self.row(f, tr('GitHub token (optional)'), self.ttk.Entry(f, textvariable=self.var('update_token'), width=50, show='•'),
+                 tr('Optional: the updater checks the public repository without a token. '
+                    "Paste a GitHub token only if you hit GitHub's anonymous rate limit "
+                    '(or sign in once with the GitHub CLI: gh auth login). Kept in settings.json on this PC.'))
         self.buttons(f, ((tr('Check now'), lambda: self.check_updates(manual=True)),
                          (tr('Release page'), lambda: webbrowser.open(updater.RELEASES_PAGE))), top=8)
         self.update_note = self.note(f, tr('This is version {version}.', version=VERSION), top=6)
+        if 'P1_GPDIRECT' in self.switches:
+            cores = physical_cores()
+            note = tr('may be slower on this PC') if cores < 8 else tr('recommended on this PC ({cores} cores)', cores=cores)
+            self.section(f, tr('Performance'))
+            self.check(f, 'multicore_boost', tr('Multi-core boost'),
+                       tr('Runs the parallel RSX recorder and extra SPU helpers for higher frame rates on CPUs with 8 or more cores ({note}).',
+                          note=note))
         self.section(f, tr('Runtime'))
         if 'LD_PSO_PRECOMPILE' in self.switches:
             self.check(f, 'precompile', tr('Compile shaders before playing (recommended)'),
@@ -2233,6 +2240,237 @@ class Launcher(Look):
             text = tr('♪ Music: on') if self.music_on() else tr('♪ Music: off')
         self.music_label.configure(text=text)
 
+    # ---- HD texture pack (2026-11-24, app/texpack.py) ---------------------------------------
+    def build_texpack(self, f):
+        """Graphics → All settings: the pack switch, where the pack is, Import (a folder, used where it is or
+        copied, or a .zip, extracted) and Remove. The copy runs in a thread with its progress here."""
+        ttk, px = self.ttk, self.px
+        self.section(f, tr('HD textures'))
+        self.check(f, 'texpack_on', tr('Use HD texture pack'),
+                   tr('Sharper textures from an HD texture pack: a folder of files named like 0123456789abcdef.dds '
+                      'or .png. Import uses the pack where it is (another drive, or a folder shared from another PC '
+                      'on your network) or copies it into the game folder. The game reads each texture the first '
+                      'time it is used.'), badge=tr('NEW'))
+        self.texpack_label = self.note(f, '', top=8, style='Value.TLabel')
+        self.texpack_warning = self.note(f, '', top=6, style='Warning.TLabel')
+        self.texpack_warning.grid_remove()
+        _holder, self.texpack_buttons = self.buttons(f, (
+            (tr('Import folder…'), self.texpack_import_folder), (tr('Import .zip…'), self.texpack_import_zip),
+            (tr('Remove'), self.texpack_remove)))
+        progress = ttk.Frame(f)
+        self.put(f, progress, sticky='we', pady=(10, 0))
+        self.texpack_bar = ttk.Progressbar(progress, mode='determinate', maximum=1000, length=px(220))
+        self.texpack_bar.pack(side='left')
+        self.texpack_progress = ttk.Label(progress, text='', style='Muted.TLabel')
+        self.texpack_progress.pack(side='left', padx=(px(10), 0))
+        self.texpack_cancel = ttk.Button(progress, text=tr('Cancel'), style='Small.TButton',
+                                         command=lambda: self.texpack_stop.set())
+        self.texpack_cancel.pack(side='left', padx=(px(10), 0))
+        progress.grid_remove()
+        self.texpack_progress_frame = progress
+        self.texpack_job, self.texpack_stop = None, threading.Event()
+        for key in ('texpack_dir', 'online', 'online_exe', 'game_exe'):
+            self.var(key).trace_add('write', lambda *_: self.refresh_texpack())
+        self.refresh_texpack()
+
+    def refresh_texpack(self):
+        """The pack's folder, file count and size, and whether the game that PLAY starts can read it (both read
+        in a thread: a network folder or the first look at a new executable takes a moment)."""
+        if not hasattr(self, 'texpack_label'):
+            return
+        folder = self.var('texpack_dir').get()
+        exe = play_exe({**self.s, **{k: v.get() for k, v in self.vars.items()}})
+        self.texpack_gen = gen = getattr(self, 'texpack_gen', 0) + 1
+        self.texpack_label.configure(text=tr('No HD texture pack imported yet.') if not folder else
+                                     tr('{folder} · checking…', folder=folder))
+
+        def work():
+            supported = texpack.exe_supported(exe)
+            gone = bool(folder) and not Path(folder).is_dir()
+            n, size = texpack.scan(folder) if folder and not gone else (0, 0)
+            try:
+                self.root.after(0, self.texpack_shown, gen, folder, n, size, gone, supported)
+            except (RuntimeError, self.tk.TclError):
+                pass        # the window closed meanwhile
+        threading.Thread(target=work, daemon=True).start()
+
+    def texpack_shown(self, gen, folder, n, size, gone, supported):
+        if gen != self.texpack_gen:
+            return
+        if not folder:
+            text = tr('No HD texture pack imported yet.')
+        elif gone:
+            text = tr('{folder} · folder not found (a network folder that is not connected?)', folder=folder)
+        else:
+            text = tr('{folder} · {n} textures, {gb} GB', folder=folder, n=local_number(f'{n:,}'), gb=gigabytes(size))
+        self.texpack_label.configure(text=text)
+        if supported:
+            self.texpack_warning.grid_remove()
+        else:
+            self.texpack_warning.configure(text=tr('This version of the game cannot read HD texture packs: the pack '
+                                                   'is ignored until the game is updated to a version that can.'))
+            self.texpack_warning.grid()
+
+    def texpack_busy(self):
+        if self.texpack_job and self.texpack_job.is_alive():
+            self.messagebox.showinfo(APP_NAME, tr('A texture pack is still being copied: wait for it, or press Cancel.'))
+            return True
+        return False
+
+    def texpack_use(self, folder):
+        self.var('texpack_dir').set(str(folder))
+        self.var('texpack_on').set('1')
+        self.refresh_status(tr('HD texture pack set: {folder}', folder=folder))
+
+    def texpack_import_folder(self):
+        if self.texpack_busy():
+            return
+        picked = self.filedialog.askdirectory(title=tr('Your HD texture pack folder'))
+        if not picked:
+            return
+        self.root.configure(cursor='watch')
+        self.root.update_idletasks()
+        try:
+            folder, n, size = texpack.find_pack(picked)
+        finally:
+            self.root.configure(cursor='')
+        if not n:
+            self.messagebox.showerror(APP_NAME, tr('No texture files were found in {path}.\n\nAn HD texture pack is a '
+                                                   'folder of files named like 0123456789abcdef.dds or .png.',
+                                                   path=Path(picked)))
+            return
+        try:
+            Path(folder).resolve().relative_to(texpack.PACKS_DIR.resolve())
+            self.texpack_use(folder)           # already in the game folder
+            return
+        except (OSError, ValueError):
+            pass
+        dest = texpack.dest_for(Path(folder).name)
+        answer = self.messagebox.askyesnocancel(APP_NAME, tr(
+            'Found {n} textures ({gb} GB) in:\n{folder}\n\nUse the pack where it is? Nothing is copied; the folder '
+            'has to stay there (a folder shared from another PC works too, while that PC is on).\n\n'
+            'Yes: use it where it is.\nNo: copy it into the game folder ({dest}; {gb} GB of free space needed).\n'
+            'Cancel: do nothing.', n=local_number(f'{n:,}'), gb=gigabytes(size), folder=folder, dest=dest))
+        if answer is None:
+            return
+        if answer:
+            self.texpack_use(folder)
+        else:
+            self.texpack_start('copy', Path(folder), dest)
+
+    def texpack_import_zip(self):
+        if self.texpack_busy():
+            return
+        path = self.filedialog.askopenfilename(title=tr('Your HD texture pack (.zip)'), filetypes=[('Zip', '*.zip')])
+        if not path:
+            return
+        path = Path(path)
+        dest = texpack.dest_for(path.stem)
+        if not self.messagebox.askyesno(APP_NAME, tr('Extract the HD texture pack into the game folder?\n\n{path}\n→ '
+                                                     '{dest}\n\nThe free space is checked first; the .zip itself is '
+                                                     'not changed.', path=path, dest=dest)):
+            return
+        self.texpack_start('zip', path, dest)
+
+    def texpack_start(self, kind, src, dest):
+        stop = self.texpack_stop = threading.Event()
+        self.texpack_bar.configure(value=0)
+        self.texpack_progress.configure(text=tr('Checking the free space…'))
+        self.texpack_cancel.configure(state='normal')
+        self.texpack_progress_frame.grid()
+        for b in self.texpack_buttons:
+            b.configure(state='disabled')
+
+        def progress(done_f, total_f, done_b, total_b):
+            try:
+                self.root.after(0, self.texpack_progressed, kind, done_f, total_f, done_b, total_b)
+            except (RuntimeError, self.tk.TclError):
+                pass
+
+        def work():
+            error = None
+            try:
+                if kind == 'copy':
+                    texpack.copy_pack(src, dest, progress, stop)
+                else:
+                    texpack.extract_zip(src, dest, progress, stop)
+            except texpack.Stopped:
+                error = ''
+            except Exception as e:        # OSError, a damaged .zip (BadZipFile), ...
+                error = str(e) or type(e).__name__
+            try:
+                self.root.after(0, self.texpack_done, dest, error)
+            except (RuntimeError, self.tk.TclError):
+                pass
+        self.texpack_job = threading.Thread(target=work, daemon=True)
+        self.texpack_job.start()
+
+    def texpack_progressed(self, kind, done_f, total_f, done_b, total_b):
+        self.texpack_bar.configure(value=done_b * 1000 // total_b if total_b else 1000)
+        what = tr('Copying textures') if kind == 'copy' else tr('Extracting textures')
+        self.texpack_progress.configure(text=tr('{what}: {done} of {total} files · {gb_done} of {gb} GB', what=what,
+                                                done=local_number(f'{done_f:,}'), total=local_number(f'{total_f:,}'),
+                                                gb_done=gigabytes(done_b), gb=gigabytes(total_b)))
+
+    def texpack_done(self, dest, error):
+        self.texpack_progress_frame.grid_remove()
+        for b in self.texpack_buttons:
+            b.configure(state='normal')
+        if getattr(self, 'closing_texpack', False):
+            return
+        if error is None:
+            self.texpack_use(dest)
+            self.messagebox.showinfo(APP_NAME, tr('Done: the HD texture pack is in {folder} and switched on.',
+                                                  folder=dest))
+        elif error == '':
+            self.refresh_status(tr('The texture pack copy was stopped. Import it again to go on where it stopped.'))
+        else:
+            self.messagebox.showerror(APP_NAME, tr('Could not import the HD texture pack:\n{error}', error=error))
+
+    def texpack_remove(self):
+        if self.texpack_busy():
+            return
+        folder = self.var('texpack_dir').get()
+        if not folder:
+            self.messagebox.showinfo(APP_NAME, tr('No HD texture pack is set.'))
+            return
+        delete = False
+        if texpack.ours(folder):
+            _n, size = texpack.scan(folder)
+            answer = self.messagebox.askyesnocancel(APP_NAME, tr(
+                'Stop using the HD texture pack in:\n{folder}\n\nThe launcher copied it there. Also delete that copy '
+                '({gb} GB)? This cannot be undone; the pack you imported it from is not touched.\n\nYes: stop using '
+                'it and delete the copy.\nNo: stop using it and keep the files.\nCancel: do nothing.',
+                folder=folder, gb=gigabytes(size)), default='no')
+            if answer is None:
+                return
+            delete = answer
+        elif not self.messagebox.askyesno(APP_NAME, tr('Stop using the HD texture pack in:\n{folder}\n\nIts files are '
+                                                       'not touched.', folder=folder)):
+            return
+        self.var('texpack_on').set('0')
+        self.var('texpack_dir').set('')
+        if not delete:
+            self.refresh_status(tr('The HD texture pack is no longer used.'))
+            return
+        self.texpack_stop = threading.Event()
+        self.refresh_status(tr('Deleting the copied HD texture pack…'))
+
+        def work():
+            try:
+                n, error = texpack.delete_copied(folder), None
+            except OSError as e:
+                n, error = 0, str(e)
+            try:
+                self.root.after(0, lambda: self.messagebox.showerror(APP_NAME, tr(
+                    'Could not delete the copy:\n{error}', error=error)) if error else self.refresh_status(
+                    tr('The copied HD texture pack was deleted ({n} files).', n=local_number(f'{n:,}'))))
+            except (RuntimeError, self.tk.TclError):
+                pass
+        self.texpack_job = threading.Thread(target=work, daemon=True)
+        self.texpack_job.start()
+
+    # ---- actions ----------------------------------------------------------------------------
     def log_path(self):
         return LOG_DIR / 'last_run.log'
 
@@ -2259,6 +2497,12 @@ class Launcher(Look):
         the status bar; the game starts once it is done."""
         if self.process or self.preparing:
             return
+        if getattr(self, 'shader_stop', None) is not None:
+            fpscan.set_background(True)   # drop prebuilder to IDLE priority so game plays smoothly while building
+            if hasattr(self, 'home_shader_skip'):
+                self.home_shader_skip.configure(state='disabled')
+            if hasattr(self, 'shader_skip_button'):
+                self.shader_skip_button.configure(state='disabled')
         if self.patch_proc:
             self.messagebox.showinfo(APP_NAME, tr('The game is being rebuilt with the patches; PLAY works again '
                                                   'when that is done (Patches page).'))
@@ -2325,7 +2569,7 @@ class Launcher(Look):
                      'on for single player).', n=len(dropped))
         else:
             msg = tr('Game running… the log is in Advanced → Log.')
-        pack = None   # release: no HD texture pack; what prepare_game did with the HD texture pack (no new look at the folder here)
+        pack = texpack.last_state   # what prepare_game did with the HD texture pack (no new look at the folder here)
         if pack == 'on':
             msg += ' ' + tr('HD texture pack on.')
         elif pack == 'missing':
@@ -2349,6 +2593,12 @@ class Launcher(Look):
     def launch_failed(self, error):
         self.preparing = False
         self.play_button.configure(text=tr('PLAY'), state='normal')
+        if getattr(self, 'shader_stop', None) is not None:
+            fpscan.set_background(False)   # game closed: restore BELOW_NORMAL so background prebuild finishes faster
+            if hasattr(self, 'home_shader_skip'):
+                self.home_shader_skip.configure(state='normal')
+            if hasattr(self, 'shader_skip_button'):
+                self.shader_skip_button.configure(state='normal')
         self.refresh_status()
         self.messagebox.showerror(APP_NAME, tr('The game did not start:\n{error}', error=error))
 
@@ -2394,6 +2644,12 @@ class Launcher(Look):
         self.join_thread = None
         self.preparing = False
         self.play_button.configure(text=tr('PLAY'), state='normal')
+        if getattr(self, 'shader_stop', None) is not None:
+            fpscan.set_background(False)   # game closed: restore BELOW_NORMAL so background prebuild finishes faster
+            if hasattr(self, 'home_shader_skip'):
+                self.home_shader_skip.configure(state='normal')
+            if hasattr(self, 'shader_skip_button'):
+                self.shader_skip_button.configure(state='normal')
         self.refresh_status()
         self.draw_banner()
         if error:
@@ -2506,6 +2762,12 @@ class Launcher(Look):
             return                   # the launcher is closing it (close): nothing to show
         self.log_append(self.game_log, self.game_tail.read())
         self.play_button.configure(text=tr('PLAY'), state='normal')
+        if getattr(self, 'shader_stop', None) is not None:
+            fpscan.set_background(False)   # game closed: restore BELOW_NORMAL so background prebuild finishes faster
+            if hasattr(self, 'home_shader_skip'):
+                self.home_shader_skip.configure(state='normal')
+            if hasattr(self, 'shader_skip_button'):
+                self.shader_skip_button.configure(state='normal')
         if self.current == 'trophies':
             self.refresh_trophies()   # host/trophies: what the game just unlocked
         if self.embedded or not WINDOWS:
@@ -2543,6 +2805,8 @@ class Launcher(Look):
     def close(self):
         if getattr(self, 'closing', False):
             return                   # already waiting for the game to close (the window is pumped meanwhile)
+        if getattr(self, 'shader_stop', None) is not None:
+            self.shader_stop.set()
         joining = getattr(self, 'join_thread', None)
         if joining and joining.is_alive():
             if not self.messagebox.askyesno(APP_NAME, tr('The game files are still being joined. Close anyway? '

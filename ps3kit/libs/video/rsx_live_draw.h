@@ -172,6 +172,9 @@ int  rsx_live_draw_debug_surface_from_guest(u32 location, u32 offset);
 /* Release all D3D12 resources. */
 void rsx_live_draw_shutdown(void);
 
+/* fps240 RSX-CUT1 (RSX_DSP_BATCH=1): hoisted FIFO burst dispatch (cellGcmSys.c). */
+int  rsx_live_draw_w2_burst_be(u32 type, u32 method, u32 count, u32 dea0);
+
 #ifdef __cplusplus
 }
 #endif

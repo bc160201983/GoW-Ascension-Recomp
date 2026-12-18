@@ -622,6 +622,12 @@ static SRWLOCK s_workload_registry_lock = SRWLOCK_INIT;
  * whose bit is set here is never admitted to an SPU slot nor picked by a poll (a policy module
  * already running keeps its SPU until it leaves). The hooks are NULL unless nexec installs them. */
 volatile uint32_t g_spurs_wid_block;
+/* fps240 SPU lend2 (2026-12-05, comb-f240 nrinline.c NRI_HELP_LEAVE=1): per-lane workload block. A wid whose bit is set
+ * in g_spurs_lane_wid_block[spu] is neither admitted to that SPU slot nor picked (nor kept) by that SPU's poll; other
+ * lanes are not affected. Set while a helper thread holds that lane's module-210 context (wid 13), so the lane serves
+ * other workloads or sleeps instead of re-entering wid 13 to find nothing. All zero (nobody sets it) = no change. */
+volatile uint32_t g_spurs_lane_wid_block[CELL_SPURS_MAX_SPU];
+volatile long long g_spurs_lane_block_skips;   /* admissions / poll picks skipped for a lane block (statistics) */
 volatile long long g_spurs_wid_cycles[32];   /* nexec: thread CPU cycles of each wid's PM runs */
 void (*g_spurs_wkl_added_hook)(uint32_t spurs_ea, uint32_t wid, uint64_t data, const char* cls, const char* inst);
 void (*volatile g_spurs_ready_hook)(uint32_t spurs_ea, uint32_t wid);
@@ -1073,6 +1079,37 @@ void spurs_external_event(void)
          * the instance lock and go back to sleep. */
         if (!spurs_kernel_spin()) WakeAllConditionVariable(&si->wake);
         if (cleared) spurs_kernel_kick(si);   /* cpu: a parked or event-waiting kernel (SPURS_KERNEL_PARK / _EVWAIT) */
+    }
+}
+
+/* fps240 SPU lend2 (2026-12-05): set / clear lane `spu`'s block of workload `wid` (g_spurs_lane_wid_block). A clear is a
+ * wake source (after the store): the lane may take the wid again, and an idle pool / parked kernel would not look
+ * otherwise (readyCount did not change). */
+void spurs_lane_wid_block(uint32_t spu, uint32_t wid, int on)
+{
+    if (spu >= CELL_SPURS_MAX_SPU || wid >= 32) return;
+    if (on) { __atomic_or_fetch(&g_spurs_lane_wid_block[spu], 1u << wid, __ATOMIC_SEQ_CST); return; }
+    __atomic_and_fetch(&g_spurs_lane_wid_block[spu], ~(1u << wid), __ATOMIC_SEQ_CST);
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        struct SpursInst* si = &s_inst[i];
+        if (!__atomic_load_n(&si->ea, __ATOMIC_ACQUIRE)) continue;
+        if (!s_zp_any && !spurs_kernel_spin()) WakeAllConditionVariable(&si->wake);
+        spurs_kernel_kick(si);
+    }
+}
+long long spurs_lane_block_skips(void) { return __atomic_load_n(&g_spurs_lane_block_skips, __ATOMIC_RELAXED); }
+/* fps240 SPU edgehelp (2026-12-05, comb-f240 nexec.c NCV_HELP_LEAVE=1): several workloads of one lane at once (the three
+ * EDGE wids 15-17 while a helper thread holds that lane's EDGE identity), one wake for the clear. Same rules as above. */
+void spurs_lane_wid_block_mask(uint32_t spu, uint32_t mask, int on)
+{
+    if (spu >= CELL_SPURS_MAX_SPU || !mask) return;
+    if (on) { __atomic_or_fetch(&g_spurs_lane_wid_block[spu], mask, __ATOMIC_SEQ_CST); return; }
+    __atomic_and_fetch(&g_spurs_lane_wid_block[spu], ~mask, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        struct SpursInst* si = &s_inst[i];
+        if (!__atomic_load_n(&si->ea, __ATOMIC_ACQUIRE)) continue;
+        if (!s_zp_any && !spurs_kernel_spin()) WakeAllConditionVariable(&si->wake);
+        spurs_kernel_kick(si);
     }
 }
 
@@ -2950,6 +2987,7 @@ u32 spurs_poll_select(u32 ea, u32 cur, u32 spu)
             continue;
         const u32 p = gb_g6_prio(w, wkl_prio(ea, w, spu), si->active[3], w == cur, 1);
         if (!p) continue;
+        if (__builtin_expect(g_spurs_lane_wid_block[spu] != 0, 0) && (g_spurs_lane_wid_block[spu] & (1u << w))) continue;   /* fps240 lend2: not on this lane now (cur too) */
         if (w != cur && (g_spurs_wid_block & (1u << w))) continue;   /* nexec */
         const u32 ready = wkl_ready(ea, w);
         const int sig = wkl_signalled(ea, w);
@@ -3050,6 +3088,10 @@ static int spurs_admit(struct SpursInst* si, u32 sn, u32 ea, u32 enabled,
             !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
             continue;
         if (g_spurs_wid_block & (1u << wid)) continue;   /* nexec: served natively */
+        if (__builtin_expect(g_spurs_lane_wid_block[sn & 7u] != 0, 0) && (g_spurs_lane_wid_block[sn & 7u] & (1u << wid))) {   /* fps240 lend2 */
+            __atomic_add_fetch(&g_spurs_lane_block_skips, 1, __ATOMIC_RELAXED);
+            continue;
+        }
         u32 wprio = wkl_prio(ea, wid, sn);
         /* SPURS_NSPUS: a lane past the title's count has no priority of its
          * own (the title set 0 there for almost every workload); it takes

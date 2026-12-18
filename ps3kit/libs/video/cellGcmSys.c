@@ -1976,8 +1976,12 @@ static void gcm_resync_dump(const char* why, u32 getoff, u32 put)
     if (t) CloseHandle(t);
 }
 
+static int s_rel_front;              /* ACUT S2 (ACUT_FRONT, see gcm_rel_print) */
+static void gcm_rel_drain_resync(void);
 static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 {
+    /* ACUT S2: queued releases come before the fences this resync rescues (it pushes references too) */
+    if (__builtin_expect(s_rel_front, 0)) gcm_rel_drain_resync();
     gcm_br_dump();
     /* merge 0.1.17a: what OCCL holds now (rsx_live_draw.c; prints only while OCCL is set up, first 4 times) */
     { extern void rsx_live_draw_occl_freeze_dump(const char* why); rsx_live_draw_occl_freeze_dump(why); }
@@ -2678,9 +2682,147 @@ void cellGcm_pace_note_tick_past(double past_us, int precise)
     }
 }
 
+/* fps240 P0 (2026-12-03): F240_P0=1 (measurement only, off by default;
+ * ascension host\fps240\p0\README.md). The FIFO method words between two
+ * releases -- NV4097 0x1D70 / 0x1D74 (back-end write / texture-read semaphore
+ * release), 0x1800 GET_REPORT, an NV406E 0x6C semaphore release; a flip ends
+ * the frame's last one -- hashed as one segment, with the operands that are
+ * guest addresses or running values masked to 0 (gcm_p0_masked). A segment
+ * counts as "same" when its hash was among the last frame's and not yet
+ * matched by an earlier segment of this frame (a multiset). Rides on the
+ * GCM_METHOD_HASH call sites (s_mhash_on == 2 below), so it sees every word
+ * the walker hands the live engine, in order; F240_P0 unset: s_mhash_on stays
+ * 0 and none of this is called. All on the walker thread. The per-word hash is
+ * not timed (a timer per word would cost more than it); the segment ends and
+ * the swaps are. */
+#define P0S_N    16384u
+#define P0S_MAXN (P0S_N / 4u * 3u)
+typedef struct { unsigned long long key[P0S_N]; u32 cnt[P0S_N]; u32 n; } gcm_p0_set;
+static gcm_p0_set s_p0s_set[2];
+static int s_p0s_cur;
+static unsigned long long s_p0s_h, s_p0s_wseg;
+static unsigned long long s_p0s_segs, s_p0s_same, s_p0s_rep, s_p0s_frames, s_p0s_words, s_p0s_ovf, s_p0s_qpc;
+static u32 gcm_p0_add(gcm_p0_set* s, unsigned long long k)
+{
+    u32 i = (u32)(k ^ (k >> 32)) & (P0S_N - 1u);
+    for (;;) {
+        if (s->key[i] == k) return s->cnt[i]++;
+        if (!s->key[i]) {
+            if (s->n >= P0S_MAXN) return ~0u;
+            s->key[i] = k; s->cnt[i] = 1u; s->n++;
+            return 0;
+        }
+        i = (i + 1u) & (P0S_N - 1u);
+    }
+}
+static int gcm_p0_take(gcm_p0_set* s, unsigned long long k)
+{
+    u32 i = (u32)(k ^ (k >> 32)) & (P0S_N - 1u);
+    for (;;) {
+        if (s->key[i] == k) { if (!s->cnt[i]) return 0; s->cnt[i]--; return 1; }
+        if (!s->key[i]) return 0;
+        i = (i + 1u) & (P0S_N - 1u);
+    }
+}
+/* Operands masked out of a segment's hash: the reference value, surface /
+ * texture / vertex-texture / vertex-array / index offsets, the fragment program
+ * address, the report offset, the semaphore offset and values. */
+static inline int gcm_p0_masked(u32 mm)
+{
+    if (mm >= 0x2000u) return 0;   /* another subchannel's method */
+    switch (mm) {
+    case 0x0050u: case 0x0210u: case 0x0214u: case 0x0218u: case 0x0288u: case 0x028Cu:
+    case 0x08E4u: case 0x1800u: case 0x181Cu: case 0x1D6Cu: case 0x1D70u: case 0x1D74u:
+        return 1;
+    default: break;
+    }
+    if (mm >= 0x1680u && mm < 0x16C0u) return 1;                         /* VERTEX_DATA_ARRAY_OFFSET 0-15 */
+    if (mm >= 0x1A00u && mm < 0x1C00u && (mm & 0x1Fu) == 0) return 1;   /* TEXTURE_OFFSET, units 0-15 */
+    if (mm >= 0x0900u && mm < 0x0980u && (mm & 0x1Fu) == 0) return 1;   /* VERTEX_TEXTURE_OFFSET, units 0-3 */
+    return 0;
+}
+static void gcm_p0_seg_end(void)
+{
+    if (!s_p0s_wseg) return;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    const unsigned long long k = (s_p0s_h ^ (s_p0s_wseg * 0xC2B2AE3D27D4EB4Full)) | 1ull;
+    s_p0s_segs++; s_p0s_words += s_p0s_wseg;
+    if (gcm_p0_take(&s_p0s_set[s_p0s_cur ^ 1], k)) s_p0s_same++;
+    const u32 before = gcm_p0_add(&s_p0s_set[s_p0s_cur], k);
+    if (before == ~0u) s_p0s_ovf++;
+    else if (before) s_p0s_rep++;
+    s_p0s_h = 0; s_p0s_wseg = 0;
+    QueryPerformanceCounter(&t1);
+    s_p0s_qpc += (unsigned long long)(t1.QuadPart - t0.QuadPart);
+}
+/* One method word (m with its subchannel bits, as gcm_mhash gets it). */
+static inline void gcm_p0_word(u32 m, u32 a)
+{
+    const u32 mm = m & ~3u;
+    if (gcm_p0_masked(mm)) a = 0;
+    unsigned long long h = s_p0s_h ^ (((unsigned long long)mm << 32) | a);
+    h *= 0x9E3779B185EBCA87ull; h ^= h >> 29;
+    s_p0s_h = h; s_p0s_wseg++;
+    if (mm == 0x1D70u || mm == 0x1D74u || mm == 0x1800u) gcm_p0_seg_end();
+}
+/* An NV406E semaphore release (0x6C): a segment end too. */
+static void gcm_p0_release(void)
+{
+    gcm_p0_word(0x2006Cu, 0);   /* a tag no NV4097 word has */
+    gcm_p0_seg_end();
+}
+/* A flip: the frame's last segment ends, this frame's set becomes the last's. */
+static void gcm_p0_frame(void)
+{
+    gcm_p0_seg_end();
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    s_p0s_cur ^= 1;
+    memset(s_p0s_set[s_p0s_cur].key, 0, sizeof s_p0s_set[s_p0s_cur].key);
+    s_p0s_set[s_p0s_cur].n = 0;
+    s_p0s_frames++;
+    QueryPerformanceCounter(&t1);
+    s_p0s_qpc += (unsigned long long)(t1.QuadPart - t0.QuadPart);
+}
+/* The [p0] line, after [pace2] (same window): this window's deltas of the
+ * draw totals (rsx_live_draw.c ld_p0_draw) and of the segment totals above. */
+static void gcm_p0_print(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("F240_P0"); on = e && e[0] == '1'; }
+    if (!on) return;
+    extern int rsx_live_draw_p0_totals(unsigned long long* out, int n);
+    enum { D_FRAMES, D_DRAWS, D_SAME, D_SAME_NC, D_SAME_SD, D_REP, D_BYTES, D_QPC, D_NODATA, D_OVF, D_CAPPED, D_NOFP, D_N };
+    unsigned long long d[D_N] = {0};
+    (void)rsx_live_draw_p0_totals(d, D_N);
+    const unsigned long long sg[7] = { s_p0s_frames, s_p0s_segs, s_p0s_same, s_p0s_rep, s_p0s_words, s_p0s_qpc, s_p0s_ovf };
+    static unsigned long long pd[D_N], ps[7];
+    unsigned long long x[D_N], y[7];
+    for (int i = 0; i < D_N; i++) { x[i] = d[i] - pd[i]; pd[i] = d[i]; }
+    for (int i = 0; i < 7; i++) { y[i] = sg[i] - ps[i]; ps[i] = sg[i]; }
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const double fr = x[D_FRAMES] ? (double)x[D_FRAMES] : 1.0, sfr = y[0] ? (double)y[0] : 1.0;
+    const double dr = x[D_DRAWS] ? (double)x[D_DRAWS] : 1.0, sn = y[1] ? (double)y[1] : 1.0;
+    const double ms_tick = f.QuadPart ? 1000.0 / (double)f.QuadPart : 0.0;
+    fprintf(stderr, "[p0] per 5s: frames %llu, draws %llu (per frame %.0f), state same as last frame %.1f%%, state+data same %.1f%%,"
+                    " state repeated within frame %.1f%%, segments %llu (per frame %.0f), segments same as last frame %.1f%%,"
+                    " bytes hashed %.2f MB/frame, p0 cost %.3f ms/frame;"
+                    " state without vertex constants same %.1f%%, segments repeated within frame %.1f%%, segment words per frame %.0f,"
+                    " draws without data key %.1f%%, without fp %llu, spans capped %llu, set full %llu/%llu, draw part %.3f ms/frame%c",
+            x[D_FRAMES], x[D_DRAWS], (double)x[D_DRAWS] / fr, 100.0 * (double)x[D_SAME] / dr, 100.0 * (double)x[D_SAME_SD] / dr,
+            100.0 * (double)x[D_REP] / dr, y[1], (double)y[1] / sfr, 100.0 * (double)y[2] / sn,
+            ((double)x[D_BYTES] / fr + (double)y[4] * 8.0 / sfr) / 1048576.0,
+            (double)x[D_QPC] * ms_tick / fr + (double)y[5] * ms_tick / sfr,
+            100.0 * (double)x[D_SAME_NC] / dr, 100.0 * (double)y[3] / sn, (double)y[4] / sfr,
+            100.0 * (double)x[D_NODATA] / dr, x[D_NOFP], x[D_CAPPED], x[D_OVF], y[6],
+            (double)x[D_QPC] * ms_tick / fr, 10);
+}
+
 /* Called right before each Present (rsx_live_draw.c ld_present), on the
  * walker thread. */
 static u32 s_p2_833, s_p2_167, s_p2_333, s_p2_50;   /* gpupull step 3 [pace2] */
+static u32 s_p2_417, s_p2_694;   /* fps240 (2026-12-03): printed at the END of the [pace2] line (parsers keep working) */
 void cellGcm_pace_note_present(void)
 {
     if (s_pace_log < 0) { const char* e = getenv("GCM_PACE_LOG"); s_pace_log = !(e && *e == '0'); }
@@ -2691,6 +2833,8 @@ void cellGcm_pace_note_present(void)
         gcm_pace_bin(s_pace.ivl, PACE_IVL_BINS, d, &s_pace.ivl_max, &s_pace.n_ivl);
         s_pace.ivl_sum += (double)d; s_pace.ivl_sq += (double)d * (double)d;
         if (d >= 20000) s_pace.n_ivl20++;
+        if (d >= 4167) s_p2_417++;   /* fps240 (2026-12-03): slower than 240 / 144 fps */
+        if (d >= 6944) s_p2_694++;
         if (d >= 8333) s_p2_833++;
         if (d >= 16667) s_p2_167++;
         if (d >= 33333) s_p2_333++;
@@ -2741,9 +2885,11 @@ void cellGcm_pace_note_present(void)
           sum += v * c; left -= c;
       }
       const double low = k ? sum / (double)k / 1000.0 : 0.0;
-      fprintf(stderr, "[pace2] per 5s: frames %u, >=8.33 ms %u, >=16.7 ms %u, >=33.3 ms %u, >=50 ms %u, slowest 1%% (%u) mean %.3f ms = %.1f fps%c",
-              n, s_p2_833, s_p2_167, s_p2_333, s_p2_50, k, low, low > 0.0 ? 1000.0 / low : 0.0, 10);
-      s_p2_833 = s_p2_167 = s_p2_333 = s_p2_50 = 0; }
+      fprintf(stderr, "[pace2] per 5s: frames %u, >=8.33 ms %u, >=16.7 ms %u, >=33.3 ms %u, >=50 ms %u, slowest 1%% (%u) mean %.3f ms = %.1f fps, >=4.17 ms %u, >=6.94 ms %u%c",
+              n, s_p2_833, s_p2_167, s_p2_333, s_p2_50, k, low, low > 0.0 ? 1000.0 / low : 0.0, s_p2_417, s_p2_694, 10);
+      s_p2_833 = s_p2_167 = s_p2_333 = s_p2_50 = s_p2_417 = s_p2_694 = 0; }
+    gcm_p0_print();   /* fps240 P0 (2026-12-03): [p0], F240_P0=1 only */
+    { extern void rsx_live_draw_f240cut_print(void); rsx_live_draw_f240cut_print(); }   /* fps240 cuts (2026-12-03): [f240cut], F240_CUT=1 only */
     const long long lp = s_pace.last_present, rt = s_pace.rel_t;
     memset(&s_pace, 0, sizeof s_pace);
     s_pace.last_present = lp; s_pace.rel_t = rt; s_pace.win0 = now;
@@ -2769,6 +2915,166 @@ static void gcm_flip_pace_block(void)
         usleep(left > 1000 ? (useconds_t)(left - 500) : 100);
 #endif
     }
+}
+
+/* ACUT (fps240, 2026-12-05; ascension host/fps240/p1/ACUT.md sections 5 / 7, p1/acut-s1.diff). Each switch default
+ * off, read once with the walk's other gates; unset: today's walk, word for word.
+ *   ACUT_COUNT=1 (S0, counters only): an [acut] line every 5 s after the [walk] line. Per frame (flip words): FIFO
+ *     headers and their data words by path -- P1 packet (batch path, P1), batch (other), small P1 packet (ACUT_SMALLPK),
+ *     per word: lean / with a sync word (label 0x1D70 / 0x1D74, reference 0x50, report 0x1800, report DMA, ...) /
+ *     subchannel != 0 (2D, inline transfers, blits, user commands), semaphore, JUMP / CALL / RET, flip, other -- the
+ *     64-byte FIFO lines walked (in walk order: a line counts again after the walk left it), draws (END words, lean
+ *     paths), 2D words by subchannel and 2D bursts (a subchannel != 0 packet after one that was not: S3's barriers), and
+ *     how many draws lie between two guest-visible releases (labels 0x1D70 / 0x1D74, semaphore release, reference,
+ *     report 0x1800, flip, user command): a histogram (S3's frontier lag).
+ *   ACUT_PK2=1 (S1 L1): a packet the P1 path took (rsx_live_draw_p1_packet) is not walked a second time word by word
+ *     when that loop can only matter for 0x1D6C (GCM_METHOD_HASH / F240_P0 off and the stateless walk): only the 0x1D6C
+ *     word(s) of the packet go to rsx_process_method, as the loop would have sent them.
+ *   ACUT_SMALLPK=1 (S1 L2): under P1, a 1-3 word packet that passes the batch path's gates (lean, subchannel 0, one IO
+ *     page, no walker special; rsx_live_draw_p1_packet refuses END and flips) goes to A's log as one packet entry
+ *     (class 0: the recorder replays it word by word) instead of three calls per word. =2: 2-3 word packets only (a
+ *     1-word entry is 8 bytes bigger than its pair).
+ *   ACUT_SYNC=1 (S1 L3): a reference / label release / report-DMA word (0x50, 0x1D70, 0x1D74, 0x1A8) on subchannel 0
+ *     under the lean walk takes a direct path with exactly the calls the full per-word path makes for it there
+ *     (method EA, method hash, rsx_live_draw_method, copy fence + vtx_join, rsx_process_method, reference push / report
+ *     DMA), past the ~10 diagnostic gates the lean walk has already ruled out. Reports (0x1800 / 0x17C8) keep the full
+ *     path. */
+enum { AC_H_P1PK, AC_H_BATCH, AC_H_SMALL, AC_H_LEAN, AC_H_SYNC, AC_H_SEM, AC_H_SUB, AC_H_CTRL, AC_H_FLIP, AC_H_OTHER, AC_H_N };
+static int s_acut_count, s_acut_pk2, s_acut_small, s_acut_sync;
+static unsigned long long s_acut_h[AC_H_N], s_acut_w[AC_H_N];   /* headers / data words by path */
+static unsigned long long s_acut_lines, s_acut_flips, s_acut_ends, s_acut_rel, s_acut_rel_hist[10];
+static unsigned long long s_acut_2d[8], s_acut_2d_bursts;
+static unsigned long long s_acut_pk2_pk, s_acut_pk2_words, s_acut_small_pk, s_acut_small_words, s_acut_sync_words;
+static unsigned long long s_acut_last_ends;
+static u32 s_acut_last_line;
+static int s_acut_in_2d, s_acut_prev_2d;
+static inline void gcm_acut_lines(u32 ea, u32 bytes)
+{
+    u32 l0 = ea >> 6;
+    const u32 l1 = (ea + bytes - 1u) >> 6;
+    if (l0 <= s_acut_last_line && s_acut_last_line <= l1) l0 = s_acut_last_line + 1u;
+    if (l1 >= l0) s_acut_lines += l1 - l0 + 1u;
+    s_acut_last_line = l1;
+}
+static void gcm_acut_release(void)
+{
+    const unsigned long long d = s_acut_ends - s_acut_last_ends;
+    s_acut_last_ends = s_acut_ends;
+    s_acut_rel++;
+    s_acut_rel_hist[d == 0 ? 0 : d == 1 ? 1 : d == 2 ? 2 : d <= 4 ? 3 : d <= 8 ? 4 : d <= 16 ? 5 : d <= 32 ? 6 :
+                    d <= 64 ? 7 : d <= 128 ? 8 : 9]++;
+}
+static void gcm_acut_print(void)
+{
+    const double pf = s_acut_flips ? 1.0 / (double)s_acut_flips : 0.0;
+    printf("[acut] per 5s: flips %llu; per frame: headers (data words) P1 packet %.0f (%.0f), batch %.0f (%.0f), small P1 "
+           "packet %.0f (%.0f), per-word lean %.0f (%.0f), per-word with sync words %.0f (%.0f), subchannel!=0 %.0f (%.0f), "
+           "semaphore %.0f, JUMP/CALL/RET %.0f, flip %.0f, other %.0f; FIFO 64-byte lines %.0f; draws %.0f; 2D words by "
+           "subchannel 1-7: %llu %llu %llu %llu %llu %llu %llu, 2D bursts %.2f; releases %.0f, draws since the previous "
+           "release 0:%llu 1:%llu 2:%llu 3-4:%llu 5-8:%llu 9-16:%llu 17-32:%llu 33-64:%llu 65-128:%llu 129+:%llu; S1 "
+           "(per 5s): PK2 %llu packets (%llu words not walked again), SMALLPK %llu packets (%llu words), SYNC %llu words%c",
+           s_acut_flips, s_acut_h[AC_H_P1PK] * pf, s_acut_w[AC_H_P1PK] * pf, s_acut_h[AC_H_BATCH] * pf,
+           s_acut_w[AC_H_BATCH] * pf, s_acut_h[AC_H_SMALL] * pf, s_acut_w[AC_H_SMALL] * pf, s_acut_h[AC_H_LEAN] * pf,
+           s_acut_w[AC_H_LEAN] * pf, s_acut_h[AC_H_SYNC] * pf, s_acut_w[AC_H_SYNC] * pf, s_acut_h[AC_H_SUB] * pf,
+           s_acut_w[AC_H_SUB] * pf, s_acut_h[AC_H_SEM] * pf, s_acut_h[AC_H_CTRL] * pf, s_acut_h[AC_H_FLIP] * pf,
+           s_acut_h[AC_H_OTHER] * pf, s_acut_lines * pf, s_acut_ends * pf, s_acut_2d[1], s_acut_2d[2], s_acut_2d[3],
+           s_acut_2d[4], s_acut_2d[5], s_acut_2d[6], s_acut_2d[7], s_acut_2d_bursts * pf, s_acut_rel * pf,
+           s_acut_rel_hist[0], s_acut_rel_hist[1], s_acut_rel_hist[2], s_acut_rel_hist[3], s_acut_rel_hist[4],
+           s_acut_rel_hist[5], s_acut_rel_hist[6], s_acut_rel_hist[7], s_acut_rel_hist[8], s_acut_rel_hist[9],
+           s_acut_pk2_pk, s_acut_pk2_words, s_acut_small_pk, s_acut_small_words, s_acut_sync_words, 10);
+    memset(s_acut_h, 0, sizeof s_acut_h); memset(s_acut_w, 0, sizeof s_acut_w);
+    memset(s_acut_rel_hist, 0, sizeof s_acut_rel_hist); memset(s_acut_2d, 0, sizeof s_acut_2d);
+    s_acut_lines = s_acut_flips = s_acut_rel = s_acut_2d_bursts = 0;
+    s_acut_ends = s_acut_last_ends = 0;
+    s_acut_pk2_pk = s_acut_pk2_words = s_acut_small_pk = s_acut_small_words = s_acut_sync_words = 0;
+}
+
+/* ACUT S2 (fps240, 2026-12-05; ascension host/fps240/p1/ACUT.md 3.2-3.4 and 7 S2, p1/ACUT-S2.md): ACUT_FRONT=1, the
+ * frontier plumbing with no capture workers. Read once with the walk's gates; default off, and unset the walk makes
+ * today's calls in today's order (the report write and the ZPASS counter moved into gcm_report_* below, unchanged).
+ *   Every guest-visible release thread A performs while walking becomes a gcm_rel_op {kind, method, argument, aux,
+ *   FIFO offset, argument EA, draw seq n} run by one executor, gcm_rel_exec: NV406E semaphore release (0x6C), reference
+ *   (0x50), back-end / texture-read label release (0x1D70 / 0x1D74; the 0x1D6C offset stays on A and rides in aux),
+ *   report DMA (0x1A8; A keeps s_report_dma too, the report hold reads it at walk time), GET_REPORT (0x1800; aux = the
+ *   report DMA), CLEAR_REPORT_VALUE (0x17C8), the flip word (0xFEADxxxx) and the flip method (0xE920 / 0xE924), user
+ *   commands (0xEB04 / 0xEB00 on the driver path, subchannel 7 0x0B00).
+ *   gcm_rel_submit: the draw seq n is A's END count (g_acut_draw_n, rsx_p1.inc p1_a_end); when nothing is queued and
+ *   every capture up to n is done (S2: always -- A captures every draw itself) A runs the op inline, at the same point
+ *   as today; otherwise the op goes to an SPSC ring (A pushes, the frontier pops in stream order under s_rel_lock).
+ *   gcm_rel_drain: runs every queued op; called at the end of each pass (before the GET / reference publish), before a
+ *   2D / NV3089 / NV308A / inline-transfer word (they write guest memory a later draw may read) and before a semaphore
+ *   ACQUIRE compares its label. Flips and (OCCL=1) type-1 GET_REPORTs are never queued: drain, then inline on A.
+ *   A drained label / reference uses the op's own 0x1D6C offset / value. In S2 the ring is always empty, so a drain is
+ *   a counter.
+ *   [frontier] line every 5 s after [walk]: ops per frame by kind, the inline share (S2: must be 100%), queued, drains.
+ * Thread-safety audit for S3 (executor on a capture worker): see the comment above gcm_rel_exec. */
+enum { GREL_SEM, GREL_REF, GREL_LABEL, GREL_REPDMA, GREL_REPORT, GREL_CLEAR, GREL_FLIPW, GREL_FLIPM, GREL_USERQ,
+       GREL_USER7, GREL_N };
+enum { GREL_DR_PASS, GREL_DR_2D, GREL_DR_ACQ, GREL_DR_FULL, GREL_DR_RESYNC, GREL_DR_FLIP, GREL_DR_OCCL, GREL_DR_N };
+typedef struct { u32 kind, m, arg, aux, off, dea; unsigned long long n, t; } gcm_rel_op;   /* S3: t = QPC us at queueing */
+#define GREL_QLEN 4096u   /* S3: was 1024 (ACUT_LEAD 512 draws at ~1.1 ops a draw in flight) */
+/* s_rel_front (ACUT_FRONT) is declared above gcm_fifo_resync_why */
+volatile int g_acut_front;                    /* the same, for rsx_p1.inc's draw numbering */
+extern volatile unsigned long long g_acut_draw_n;   /* rsx_p1.inc: A's END count, the draw seq n */
+static u32 s_rel_semoff;                      /* A: the last 0x1D6C (rsx_commands.c keeps its own copy) */
+static gcm_rel_op s_rel_q[GREL_QLEN];
+static volatile u32 s_rel_qhead, s_rel_qtail; /* SPSC: A pushes at the tail, the frontier pops at the head */
+static SRWLOCK s_rel_lock = SRWLOCK_INIT;     /* the frontier lock: one executor at a time, stream order */
+static unsigned long long s_rel_ops[GREL_N], s_rel_inline, s_rel_queued, s_rel_drains[GREL_DR_N], s_rel_drains_busy,
+                          s_rel_drained;
+/* ACUT S3 (ACUT_W=<K>, rsx_acut.inc; ascension host/fps240/p1/ACUT-S3.md): capture workers. g_acut_w_on: they run (set and
+ * cleared by A at P1 start / stop). done = every capture up to that draw seq is finished (min over the workers). A worker
+ * runs ready queued ops itself (cellGcm_acut_frontier_poll, try-lock only); A's drains wait for the captures. */
+extern volatile int g_acut_w_on;
+extern unsigned long long rsx_live_draw_acut_done(void);
+extern unsigned long long rsx_live_draw_acut_done_cached(void);
+extern void rsx_live_draw_acut_wait(unsigned long long n, int why);
+extern void rsx_live_draw_acut_wake(unsigned long long n);
+static volatile LONG s_rel_poke;              /* a worker found the lock taken: the holder looks again */
+static unsigned long long s_rel_run_w, s_rel_lag[24], s_rel_qmax;   /* under s_rel_lock / A: ops run by workers, the
+                                                                      * queue-to-run lag (log2 us), the deepest queue */
+static void gcm_rel_print(void)
+{
+    static const char* const kn[GREL_N] = { "sem", "ref", "label", "repdma", "report", "clear", "fead", "e920",
+                                            "userq", "user7" };
+    const unsigned long long fl = s_rel_ops[GREL_FLIPW] + s_rel_ops[GREL_FLIPM];
+    const double pf = fl ? 1.0 / (double)fl : 0.0;
+    unsigned long long tot = 0;
+    char line[640];
+    int o = snprintf(line, sizeof line, "[frontier] per 5s: flips %llu; ops per frame", fl);
+    for (int k = 0; k < GREL_N; k++) {
+        tot += s_rel_ops[k];
+        o += snprintf(line + o, sizeof line - (size_t)o, " %s %.1f", kn[k], s_rel_ops[k] * pf);
+    }
+    printf("%s (all %.1f); inline %.2f%% (%llu of %llu), queued %llu; drains pass %llu / 2d %llu / acquire %llu / "
+           "ring full %llu / resync %llu / flip %llu / occl report %llu, %llu not empty, %llu ops run by a drain; "
+           "draw seq %llu%c",
+           line, tot * pf, tot ? 100.0 * (double)s_rel_inline / (double)tot : 100.0, s_rel_inline, tot, s_rel_queued,
+           s_rel_drains[GREL_DR_PASS], s_rel_drains[GREL_DR_2D], s_rel_drains[GREL_DR_ACQ], s_rel_drains[GREL_DR_FULL],
+           s_rel_drains[GREL_DR_RESYNC], s_rel_drains[GREL_DR_FLIP], s_rel_drains[GREL_DR_OCCL],
+           s_rel_drains_busy, s_rel_drained, g_acut_draw_n, 10);
+    if (g_acut_w_on || s_rel_run_w || s_rel_qmax) {   /* ACUT S3 */
+        unsigned long long lt = 0, acc = 0;
+        int p50 = -1, p99 = -1;
+        for (int i = 0; i < 24; i++) lt += s_rel_lag[i];
+        for (int i = 0; i < 24 && lt; i++) {
+            acc += s_rel_lag[i];
+            if (p50 < 0 && acc * 2u >= lt) p50 = i;
+            if (p99 < 0 && acc * 100u >= lt * 99u) p99 = i;
+        }
+        printf("[frontier] S3: ops run by workers %llu, by A's drains %llu; queue-to-run lag p50 < %llu us, p99 < %llu us "
+               "(%llu timed); deepest queue %llu%c", s_rel_run_w, s_rel_drained, p50 < 0 ? 0ull : 1ull << p50,
+               p99 < 0 ? 0ull : 1ull << p99, lt, s_rel_qmax, 10);
+        s_rel_run_w = s_rel_qmax = 0; memset(s_rel_lag, 0, sizeof s_rel_lag);
+    }
+    memset(s_rel_ops, 0, sizeof s_rel_ops); memset(s_rel_drains, 0, sizeof s_rel_drains);
+    s_rel_inline = s_rel_queued = s_rel_drains_busy = s_rel_drained = 0;
+}
+/* rsx_process_method for the walker's words: under ACUT_FRONT A also notes the 0x1D6C label offset (a label op's aux). */
+static inline int gcm_rpm(rsx_state* st, u32 m, u32 arg)
+{
+    if (__builtin_expect(s_rel_front, 0) && m == 0x1D6Cu) s_rel_semoff = arg;
+    return rsx_process_method(st, m, arg);
 }
 
 /* [walk] line, every 5 s: where the FIFO walker's time goes -- walking, or
@@ -2805,6 +3111,8 @@ static void gcm_walk_stats(unsigned long long t0, unsigned long long t1)
             if (n[i]) o += snprintf(line + o, sizeof line - (size_t)o, " %s %llums (%llu)",
                                     names[i], idle[i] / 1000, n[i]);
         printf("%s%c", line, 10);
+        if (s_acut_count || s_acut_pk2 || s_acut_small || s_acut_sync) gcm_acut_print();   /* ACUT: the same 5 s */
+        if (s_rel_front) gcm_rel_print();   /* ACUT S2: the frontier, the same 5 s */
         window = t1; busy = 0;
         for (int i = 0; i < NW; i++) idle[i] = n[i] = 0;
         /* GCM_PARK_STATS=1: the park episodes of the same 5 s. */
@@ -3124,6 +3432,19 @@ unsigned long long g_w2_pk[8][12];
 extern volatile int g_w2_fifo_act;
 int rsx_live_draw_w2_packet(u32 cls, u32 type, u32 method, u32 count, u32 dea0);
 int rsx_live_draw_w2_nop(u32 count, u32 last_arg);
+int rsx_live_draw_w2_burst_be(u32 type, u32 method, u32 count, u32 dea0);
+/* P1 (fps240 step 2, rsx_p1.inc; P1=1, default off): the walker logs whole packets for the recorder. */
+extern volatile int g_ld_p1_on;
+int rsx_live_draw_p1_packet(u32 type, u32 method, u32 count, u32 dea0);
+int rsx_live_draw_p1_small(u32 type, u32 method, u32 count, u32 dea0);   /* ACUT_SMALLPK (rsx_p1.inc) */
+void rsx_live_draw_p1_kick(void);   /* p1fix: the end of a pass publishes A's records (P1 only) */
+/* gpcopy (fps240, rsx_p1.inc; P1_GPCOPY=n, default off): the copy workers read guest memory for A's pulled images;
+ * before each step that lets the PPU / an SPU reuse guest memory the walker waits until every posted copy is done.
+ * The reasons are rsx_p1.inc's P1GC_* (the same numbers). Unset: g_p1_gpc_on stays 0, no call is made. */
+extern volatile int g_p1_gpc_on;
+void rsx_live_draw_p1_gpc_fence(int why);
+enum { GCM_GPC_SEM = 0, GCM_GPC_REF, GCM_GPC_LABEL, GCM_GPC_REPORT, GCM_GPC_2D, GCM_GPC_FLIP, GCM_GPC_USER, GCM_GPC_PASS };
+#define GCM_GPC_FENCE(why) do { if (__builtin_expect(g_p1_gpc_on, 0)) rsx_live_draw_p1_gpc_fence(why); } while (0)
 static inline u32 w2_pk_class(u32 m)
 {
     if (m == 0x0100u) return 0;                                                /* NOP */
@@ -3176,6 +3497,7 @@ static int s_mhash_on = -1;
 static unsigned long long s_mhash = 0xCBF29CE484222325ull, s_mhash_n, s_mhash_frame;
 static inline void gcm_mhash(u32 m, u32 a)
 {
+    if (s_mhash_on == 2) { gcm_p0_word(m, a); return; }   /* fps240 P0 (2026-12-03): F240_P0=1 segments */
     unsigned long long h = s_mhash;
     h = (h ^ m) * 0x100000001B3ull;
     h = (h ^ a) * 0x100000001B3ull;
@@ -3184,8 +3506,375 @@ static inline void gcm_mhash(u32 m, u32 a)
 static void gcm_mhash_frame(void)
 {
     if (s_mhash_on <= 0) return;
+    if (s_mhash_on == 2) { gcm_p0_frame(); return; }   /* fps240 P0 (2026-12-03) */
     printf("[mhash] flip %llu: %llu words, hash %016llX%c", ++s_mhash_frame, s_mhash_n, s_mhash, 10);
     s_mhash = 0xCBF29CE484222325ull; s_mhash_n = 0;
+}
+
+/* GCM_ZPASS_INC=<n>: the ZPASS counter accumulates n per
+ * GET_REPORT (every query "sees" n more samples) and
+ * CLEAR_REPORT_VALUE (0x17C8, type 1) resets it, as the RSX
+ * counter does; a title that subtracts two reports otherwise
+ * reads 0, "occluded". A probe until samples are counted.
+ * (ACUT S2: moved here from the walker's per-word path, which calls these three in the order it ran them.) */
+static long s_rep_zinc = -1; static u32 s_rep_zcount;
+static inline void gcm_report_zinc(void)
+{
+    if (s_rep_zinc < 0) { const char* e = getenv("GCM_ZPASS_INC"); s_rep_zinc = e ? atol(e) : 0; }
+}
+static void gcm_report_clear(void)
+{
+    s_rep_zcount = 0;
+    { static int zc = 0; if (s_rep_zinc && zc++ < 4) printf("[zpass] CLEAR_REPORT_VALUE zpass%c", 10); }
+}
+/* NV4097_GET_REPORT: (type << 24) | offset into the report area, read from the FIFO at `dea` (FIFO offset `getoff`);
+ * `dma` is the report DMA (0x1A8) in force. */
+static void gcm_report_get(u32 v, u32 dea, u32 dma, u32 getoff)
+{
+    const u32 off = v & 0xFFFFFFu, idx = off / 16u;
+    if (s_rep_zinc && (v >> 24) == 1u) s_rep_zcount += (u32)s_rep_zinc;
+    /* GCM_ZPASS_INC=-1: every query reads 0 (an A/B of "occluded") */
+    u32 val = (v >> 24) == 1u ? (s_rep_zinc < 0 ? 0u : s_rep_zinc ? s_rep_zcount : 0xFFFFu) : 0u;
+    /* GCM_ZPASS_OCC_AB=1 (a ceiling test): every ZPASS query reads 0
+     * ("occluded") in every other [draws] window (g_ld_zocc_on). */
+    { extern volatile int g_ld_zocc_on; if (g_ld_zocc_on && (v >> 24) == 1u) val = 0u; }
+    const u64 ts = gcm_report_timestamp();
+    { extern volatile long g_gcm_report_count; g_gcm_report_count++; }
+    const int main_mem = dma == 0xFEED0001u || dma == 0xBAD68000u;
+    { /* GCM_REPORTLOG=<n>: the first n reports (default 6), with the time. */
+      static long rn = 0, rmax = -1;
+      if (rmax < 0) { const char* e = getenv("GCM_REPORTLOG"); rmax = e ? atol(e) : 6; }
+      if (rn++ < rmax) printf("[GET_REPORT] t=%lluus type=%u off=0x%X dma=0x%08X%c",
+                              ps3_qpc_us(), v >> 24, off, dma, 10);
+      /* GCM_PARK_LOG=1: the reports the SPU side acts on (not the
+       * ~800 ZPASS counts a frame), with the park lines. */
+      if (s_pk_log < 0) gcm_park_env();
+      if (s_pk_log > 0) {
+          const u32 rea = main_mem ? gcm_io2ea(off) : 0;
+          const int ring = rea && rea >= s_pk_ring_lo && rea < s_pk_ring_hi;
+          if ((v >> 24) != 1u || ring)
+              fprintf(stderr, "[gcm-rep] t=%lluus type=%u off=0x%X ring=%d%c",
+                      ps3_qpc_us(), v >> 24, off, ring, 10);
+      }
+      /* GCM_REPORTFF=1: a GET_REPORT word still 0xFFFFFFFF (a placeholder
+       * not patched yet): where it is, its neighbours, and what the same
+       * word holds when the next reports go by. */
+      static int ff = -1; static u32 ff_ea[8]; static int ff_n;
+      if (ff < 0) ff = getenv("GCM_REPORTFF") ? 1 : 0;
+      if (ff) {
+          for (int k = 0; k < ff_n; k++)
+              printf("[reportff] later ea=0x%08X now 0x%08X%c", ff_ea[k], vm_read32(ff_ea[k]), 10);
+          ff_n = 0;
+          if (v == 0xFFFFFFFFu) {
+              printf("[reportff] get=0x%X ea=0x%08X:", getoff, dea);
+              for (int k = -8; k <= 8; k++) printf(" %08X", vm_read32(dea + 4u * (u32)k));
+              printf("%c", 10);
+              if (ff_n < 8) ff_ea[ff_n++] = dea;
+              const u32 tea = gcm_io2ea(off);
+              printf("[reportff] target ea=0x%08X before:", tea);
+              for (int k = -4; k < 8; k++) printf(" %08X", tea ? vm_read32((tea & ~3u) + 4u * (u32)k) : 0u);
+              printf("%c", 10);
+          }
+      } }
+    /* GCM_REPORT_VALIDATE (default on; =0 off): a report whose
+     * type is not one the RSX has (1-5: ZPASS, ZCULL stats) or
+     * whose offset is not 16-byte aligned is not written. God of
+     * War: Ascension's command words for reports are patched in
+     * place, and the walker read one still holding a placeholder
+     * (type 0xFF, offset 0xFFEECF): the 16-byte report went to
+     * IO 0xFFEECF -> 0x11FFEECF, inside the SPU job builder's
+     * staging buffer, and the next module-216 job list carried a
+     * timestamp as a DMA element (the in-game freeze). */
+    static int s_rep_val = -1;
+    if (s_rep_val < 0) { const char* e = getenv("GCM_REPORT_VALIDATE"); s_rep_val = !(e && e[0] == '0'); }
+    const u32 rtype = v >> 24;
+    const int rep_bad = s_rep_val && (rtype < 1u || rtype > 5u || (off & 15u));
+    if (rep_bad) {
+        static int bn = 0;
+        if (bn < 16 && ++bn)
+            printf("[GET_REPORT] skipped: type=%u off=0x%06X (not a report the RSX writes) get=0x%X%c",
+                   rtype, off, getoff, 10);
+    } else if (main_mem) {
+        /* CellGcmReportData, big-endian: u64 timer, u32 value, u32 padding. */
+        const u32 rea = gcm_io2ea(off);
+        if (s_rd_on < 0) gcm_rd_init();   /* OCCL_RDIAG */
+        if (rea) {
+            /* OCCL=1 (rsx_live_draw.c): a bank report's value word is the true count of
+             * its query, written when the query has resolved; here 0xFFFF, or the word left
+             * as it is (it holds the slot's previous true count). Off: g_occl_apply = 0. */
+            int wv = 1;
+            { extern volatile int g_occl_apply;
+              if (g_occl_apply && rtype == 1u) {
+                  extern int rsx_live_draw_occl_get(u32 off, u32 rea, u32* val);
+                  u32 ov = val;
+                  const int r = rsx_live_draw_occl_get(off, rea, &ov);
+                  if (r == 0) wv = 0; else if (r > 0) val = ov;
+              } }
+            vm_write32(rea, (u32)(ts >> 32));
+            vm_write32(rea + 4u, (u32)ts);
+            if (wv) vm_write32(rea + 8u, val);
+            vm_write32(rea + 12u, 0u);
+            if (s_rd_on > 0) gcm_rd_write(rea);
+        } else { static int un = 0; if (un < 4 && ++un) printf("[GET_REPORT] main-memory offset 0x%X is not IO-mapped%c", off, 10); }
+    } else if (idx < CELL_GCM_MAX_REPORT_COUNT) {
+        s_report_data[idx].timestamp = ts;
+        s_report_data[idx].value = val;
+    }
+    /* SPU code polls these reports (a Wws job list's RSX
+     * barrier): let the SPURS kernel look again now. */
+    { extern void spurs_external_event(void); spurs_external_event(); }
+}
+
+/* ACUT S2: the release executor (see the ACUT_FRONT comment above gcm_rel_print). Each case makes exactly the calls the
+ * walker made inline for that word before S2, in the same order; what stays on A around it (copy fence, vtx_join, method
+ * hash, live engine, ACUT_COUNT / P0 counters, s_sema_offset, the 0x1D6C offset, s_report_dma) is unchanged.
+ *
+ * Thread-safety audit (for S3, where a capture worker that finishes the last capture a release waits for runs it):
+ *   - NV406E release (GREL_SEM): one vm_write32 to the label window, address taken on A (aux). Any thread.
+ *   - Labels 0x1D70 / 0x1D74 (GREL_LABEL): via rsx_process_method, whose 0x1D6C offset is a function static in
+ *     rsx_commands.c that A keeps writing at walk time -- run from another thread it would use A's CURRENT offset, not
+ *     the op's (also on A: any 0x1D6C walked after the op was queued). So a drained label op writes
+ *     VM_HLE_INJECT_BASE + (aux & 0xFFFFFF) itself (with 0x1D70's byte 0<->2 swap); only the inline one calls
+ *     rsx_process_method. Its two log statics (RSX_TRACE, the first 8 label writes) are not atomic (logs only).
+ *   - Reference (GREL_REF): rsx_process_method sets g_rsx_last_reference (only cellGcmSys.c reads it, right after),
+ *     then gcm_ref_push_at: the producer side of s_ref_q with NO lock (plain stores to s_ref_q / s_ref_qtail; its
+ *     overflow path also moves s_ref_qhead, the consumer's index -- racy today too). Safe only with one producer at a
+ *     time: the frontier lock gives that between executors, but gcm_fifo_resync (A) also pushes rescued fences, so A
+ *     must drain the frontier before any resync (S3). gcm_refw_on_push: atomics + SetEvent, any thread. A drained
+ *     reference op pushes op->arg directly (the same value; g_rsx_last_reference is A's, A's inline 0x50 writes it);
+ *     only the inline one calls rsx_process_method. gcm_ref_publish_one stays on A's pass end (s_ref_pub_lock; guest threads' polls
+ *     publish too via cellGcm_ref_on_poll), after the pass-end drain.
+ *   - GET_REPORT (GREL_REPORT): vm_write32 x4 to guest memory or s_report_data[] (the guest reads both, no lock);
+ *     gcm_report_timestamp; g_gcm_report_count++ and log counters are plain (not atomic); s_rep_zcount is executor
+ *     state (fine under the frontier lock). OCCL=1: rsx_live_draw_occl_get takes s_oc_lock in true mode but the default
+ *     mode writes s_oc.sl_gfr / sl_rea and reads s_oc.last_seq / last_off -- walk-ordered state of the last ZPASS query
+ *     -- with no lock, and it can write the value word and retire a segment: so while g_occl_apply is set a type-1
+ *     GET_REPORT is a full barrier in gcm_rel_submit (drain, then inline on A at the walk point). spurs_external_event:
+ *     atomics on s_inst[].idle, WakeAllConditionVariable, spurs_kernel_kick -- any thread, no lock held, no guest code.
+ *   - CLEAR_REPORT (GREL_CLEAR): executor state only.
+ *   - Flip method E920 / E924 (GREL_FLIPM) and a flip word that is not our marker (GREL_FLIPW): cellGcmSetFlipCommand ->
+ *     gcm_flip_request(in_fifo 0). It (a) calls gcm_flip_pace_block, which sleeps unless t_in_fifo_walker (TLS, set
+ *     only on A) -- on a worker it would block for flip pacing; (b) bumps s_flip_request_count / s_flip_status /
+ *     s_last_flip_time / s_flip_pending with plain stores (cellGcmSetFlip on the PPU writes them too); (c) RUNS GUEST
+ *     CODE on the calling thread: the flip handler via g_ps3_guest_caller (unless GCM_FLIPCB_ONTICK), and GCM_FLIP_BT
+ *     reads the caller's g_active_ctx. Our marker (GREL_FLIPW, GCM_FLIP_MARKER): gcm_set_current_display_buffer (draw
+ *     engine note) and g_gcm_flip_present_hook -- the present, which runs the P1 hand-off / D3D12 present on the
+ *     caller's thread. => Flips stay on A in S3: a flip is a full barrier in gcm_rel_submit (A drains, then runs it),
+ *     which costs one capture's latency per frame (A stops the pass at a flip anyway).
+ *   - User commands: GREL_USERQ = cellGcmQueueUserCommand: two Interlocked stores, the handler runs later on the pump;
+ *     any thread. GREL_USER7 = rsx_raise_user_cmd (sys_rsx.c): vm_write32 of the parameter + rsx_send_event ->
+ *     sys_event_queue_push_by_id (the lv2 queue's own locking; it can wake a guest thread, runs no guest code here);
+ *     its log counter is plain. Then cellGcmQueueUserCommand. Any thread, but the parameter word + event pair must
+ *     stay ordered between two user commands: the frontier lock gives that.
+ *   - Report DMA (GREL_REPDMA): rsx_process_method(0x1A8) only (an unknown method there: a debug-build log); A keeps
+ *     s_report_dma, which the GET_REPORT op carries in aux.
+ *   None of these takes s_gcm_fifo_lock; the walker holds it for the whole pass, so an executor on a worker must not
+ *   wait for it (deadlock) -- nothing here does. */
+static rsx_state* s_rel_state;   /* the walker's rsx_state (rsx_process_method's label / reference part) */
+/* `drained`: 0 = inline on A at the walk point (today's calls exactly); 1 = run by a drain, later than the walk point:
+ * a label and a reference then use the values carried in the op, not walk-time globals (A may have walked a newer
+ * 0x1D6C / 0x50 since the op was queued). */
+static void gcm_rel_exec(const gcm_rel_op* op, int drained)
+{
+    extern u32 g_rsx_last_reference;
+    switch (op->kind) {
+    case GREL_SEM:
+        vm_write32(op->aux, op->arg);
+        break;
+    case GREL_REF:
+        if (!drained) {
+            rsx_process_method(s_rel_state, 0x50u, op->arg);
+            gcm_ref_push_at(g_rsx_last_reference, op->off);
+        } else {
+            gcm_ref_push_at(op->arg, op->off);   /* the value rsx_process_method(0x50) stores */
+        }
+        break;
+    case GREL_LABEL:
+        if (!drained) {
+            rsx_process_method(s_rel_state, op->m, op->arg);
+        } else {
+            /* rsx_commands.c's 0x1D70 / 0x1D74 write, at the op's 0x1D6C offset (aux) instead of its function static
+             * (A's latest 0x1D6C); 0x1D70 swaps bytes 0 and 2 as the back end does. */
+            const u32 a = VM_HLE_INJECT_BASE + (op->aux & 0x00FFFFFFu);
+            vm_write32(a, op->m == 0x1D70u ?
+                          (op->arg & 0xFF00FF00u) | ((op->arg >> 16) & 0xFFu) | ((op->arg & 0xFFu) << 16) : op->arg);
+        }
+        break;
+    /* (S3: rsx_commands.c has no handler for 0x1A8 / 0x17C8 / 0x1800 -- only its trace / unknown-method logs: a
+     * drained op, possibly on a capture worker, leaves A's rsx_state alone) */
+    case GREL_REPDMA:
+        if (!drained) rsx_process_method(s_rel_state, 0x1A8u, op->arg);
+        break;
+    case GREL_CLEAR:
+        if (!drained) rsx_process_method(s_rel_state, op->m, op->arg);
+        gcm_report_zinc();
+        if (op->arg == 1u) gcm_report_clear();
+        break;
+    case GREL_REPORT:
+        if (!drained) rsx_process_method(s_rel_state, op->m, op->arg);
+        gcm_report_zinc();
+        gcm_report_get(op->arg, op->dea, op->aux, op->off);
+        break;
+    case GREL_FLIPW:
+        if ((op->arg & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
+            /* Queued by _cellGcmSetFlipCommand, which already did the
+             * guest-visible half of the request. */
+            gcm_set_current_display_buffer(op->arg & 7u);
+            s_flip_request_count++;
+            if (gcm_present_at_flip()) g_gcm_flip_present_hook();
+            else s_flip_pending = 1;
+        } else {
+            extern s32 cellGcmSetFlipCommand(u32 bufferId);
+            cellGcmSetFlipCommand(op->arg & 0xFFu);
+        }
+        break;
+    case GREL_FLIPM:
+        { extern s32 cellGcmSetFlipCommand(u32 bufferId); cellGcmSetFlipCommand(op->arg & 7u); }
+        break;
+    case GREL_USERQ:
+        cellGcmQueueUserCommand(op->arg);
+        break;
+    case GREL_USER7:
+        { extern void rsx_raise_user_cmd(u32 arg);
+          rsx_raise_user_cmd(op->arg);
+          /* A title that registered its handler with the HLE cellGcmSetUserHandler has no lv2 interrupt thread
+           * reading that event; its handler runs from the pump: queue it for the pump here. */
+          if (s_user_handler_opd) cellGcmQueueUserCommand(op->arg); }
+        break;
+    }
+}
+/* S2: no capture runs anywhere but on A, so every draw A has walked is captured. S3 (ACUT_W): the capture workers' done
+ * seq (rsx_acut.inc; it is A's END count again once they stop). */
+static inline unsigned long long gcm_rel_done_n(void)
+{
+    return g_acut_w_on ? rsx_live_draw_acut_done() : g_acut_draw_n;
+}
+static void gcm_rel_lag(const gcm_rel_op* op)   /* S3: the op's queue-to-run time (under s_rel_lock) */
+{
+    const unsigned long long us = ps3_qpc_us() - op->t;
+    int b = 0;
+    while (b < 23 && (1ull << b) <= us) b++;
+    s_rel_lag[b]++;
+}
+/* The frontier: every queued op, in stream order (S3: each once captures are done up to its n). */
+static void gcm_rel_drain(int why)
+{
+    s_rel_drains[why]++;
+    /* S3: a pass end / 2D / flip / resync / OCCL report is a full capture barrier: every draw walked so far is captured
+     * first (2D and the transfers write guest memory a draw not yet captured may read; GET is the executed position).
+     * Holding s_rel_lock while waiting is fine: the workers only try it. */
+    if (__builtin_expect(g_acut_w_on, 0) && why != GREL_DR_ACQ && why != GREL_DR_FULL)
+        rsx_live_draw_acut_wait(g_acut_draw_n, why);
+    if (__atomic_load_n(&s_rel_qtail, __ATOMIC_ACQUIRE) == __atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE)) return;
+    s_rel_drains_busy++;
+    AcquireSRWLockExclusive(&s_rel_lock);
+    for (u32 h = s_rel_qhead; h != __atomic_load_n(&s_rel_qtail, __ATOMIC_ACQUIRE); h++) {
+        const gcm_rel_op* op = &s_rel_q[h % GREL_QLEN];
+        if (__builtin_expect(g_acut_w_on, 0)) {   /* S3: its captures first (ACQUIRE / a full queue: per op) */
+            while (op->n > gcm_rel_done_n()) rsx_live_draw_acut_wait(op->n, why);
+            gcm_rel_lag(op);
+        }
+        gcm_rel_exec(op, 1);
+        s_rel_drained++;
+        __atomic_store_n(&s_rel_qhead, h + 1u, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&s_rel_lock);
+}
+/* ACUT S3, a capture worker (after each own draw, and while idle): the queued ops whose captures are done, in stream
+ * order, if nobody else is running the frontier (try-lock only: a worker never waits for it). A poke from a worker
+ * that found the lock taken makes the holder look once more. */
+void cellGcm_acut_frontier_poll(void)
+{
+    if (__atomic_load_n(&s_rel_qtail, __ATOMIC_ACQUIRE) == __atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE)) return;
+    if (!TryAcquireSRWLockExclusive(&s_rel_lock)) { InterlockedExchange(&s_rel_poke, 1); return; }
+    for (;;) {
+        InterlockedExchange(&s_rel_poke, 0);
+        const unsigned long long d = gcm_rel_done_n();
+        u32 h = s_rel_qhead;
+        while (h != __atomic_load_n(&s_rel_qtail, __ATOMIC_ACQUIRE) && s_rel_q[h % GREL_QLEN].n <= d) {
+            gcm_rel_lag(&s_rel_q[h % GREL_QLEN]);
+            gcm_rel_exec(&s_rel_q[h % GREL_QLEN], 1);
+            s_rel_run_w++;
+            h++;
+            __atomic_store_n(&s_rel_qhead, h, __ATOMIC_RELEASE);
+        }
+        ReleaseSRWLockExclusive(&s_rel_lock);
+        if (!__atomic_load_n(&s_rel_poke, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s_rel_qtail, __ATOMIC_ACQUIRE) == __atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE) ||
+            !TryAcquireSRWLockExclusive(&s_rel_lock))
+            return;
+    }
+}
+/* ACUT S3, a capture worker about to sleep: the oldest queued op's captures are done (it would run it instead). Read
+ * after the worker's full fence (its sleep flag); A fences between the tail store and its n_sleep read. Unlocked: the
+ * head slot is not rewritten before the head moves (a full queue drains first); a stale answer costs one 2 ms sleep or
+ * one more poll. */
+int cellGcm_acut_frontier_ready(void)
+{
+    const u32 t = __atomic_load_n(&s_rel_qtail, __ATOMIC_SEQ_CST), h = __atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE);
+    return t != h && s_rel_q[h % GREL_QLEN].n <= gcm_rel_done_n();
+}
+static void gcm_rel_drain_resync(void)
+{
+    gcm_rel_drain(GREL_DR_RESYNC);
+}
+/* A: a release op at the point the walker reaches it. Inline when nothing is outstanding (S2: every time). The fast
+ * path takes no lock: in S2 A is the only executor (S3 adds the try-lock once workers exist). */
+static void gcm_rel_submit(gcm_rel_op* op)
+{
+    extern volatile int g_occl_apply;
+    op->n = g_acut_draw_n;
+    s_rel_ops[op->kind]++;
+    /* Full barriers, never queued (A drains, then runs the op itself at the walk point): a flip (the flip handler /
+     * present run on the caller's thread, flip pacing sleeps off A, the report hold reads s_flip_request_count, and
+     * gcm_mhash_frame has closed the frame at the walk point), and under OCCL=1 a type-1 GET_REPORT
+     * (rsx_live_draw_occl_get's default mode reads walk-ordered state: s_oc.last_seq / last_off).
+     * S3: the barrier must also wait until gcm_rel_done_n() >= op->n before it runs the op. */
+    if (op->kind == GREL_FLIPW || op->kind == GREL_FLIPM ||
+        (op->kind == GREL_REPORT && (op->arg >> 24) == 1u && g_occl_apply)) {
+        gcm_rel_drain(op->kind == GREL_REPORT ? GREL_DR_OCCL : GREL_DR_FLIP);
+        s_rel_inline++;
+        gcm_rel_exec(op, 0);
+        return;
+    }
+    if (__builtin_expect(g_acut_w_on, 0)) {
+        /* S3: inline only when the queue is empty (ACQUIRE: a worker stores the head after its op ran, so every queued
+         * op's writes are seen) and A's cached done covers n (no cross-core reads per release) */
+        if (__atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE) == s_rel_qtail && rsx_live_draw_acut_done_cached() >= op->n) {
+            s_rel_inline++;
+            gcm_rel_exec(op, 0);
+            return;
+        }
+        op->t = ps3_qpc_us();
+    } else if (__atomic_load_n(&s_rel_qhead, __ATOMIC_RELAXED) == s_rel_qtail && gcm_rel_done_n() >= op->n) {
+        s_rel_inline++;
+        gcm_rel_exec(op, 0);
+        return;
+    }
+    if (s_rel_qtail - __atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE) >= GREL_QLEN) gcm_rel_drain(GREL_DR_FULL);
+    s_rel_q[s_rel_qtail % GREL_QLEN] = *op;
+    __atomic_store_n(&s_rel_qtail, s_rel_qtail + 1u, __ATOMIC_RELEASE);
+    s_rel_queued++;
+    if (__builtin_expect(g_acut_w_on, 0)) {   /* S3: the deepest queue; a sleeping set of workers is woken */
+        MemoryBarrier();   /* the tail store before the sleep reads (a worker re-reads the queue after its flag) */
+        const unsigned long long dq = s_rel_qtail - __atomic_load_n(&s_rel_qhead, __ATOMIC_ACQUIRE);
+        if (dq > s_rel_qmax) s_rel_qmax = dq;
+        rsx_live_draw_acut_wake(op->n);
+    }
+}
+static void gcm_rel_simple(u32 kind, u32 m, u32 arg, u32 aux, u32 off, u32 dea)
+{
+    gcm_rel_op op;
+    op.kind = kind; op.m = m; op.arg = arg; op.aux = aux; op.off = off; op.dea = dea; op.n = 0; op.t = 0;
+    gcm_rel_submit(&op);
+}
+/* A: a subchannel-0 (or 3D subchannel-1) reference / label / report-DMA / report word, at FIFO offset `off`. */
+static void gcm_rel_word(u32 m, u32 arg, u32 dea, u32 off)
+{
+    const u32 kind = m == 0x50u ? GREL_REF : m == 0x1A8u ? GREL_REPDMA : m == 0x17C8u ? GREL_CLEAR :
+                     m == 0x1800u ? GREL_REPORT : GREL_LABEL;
+    gcm_rel_simple(kind, m, arg, kind == GREL_LABEL ? s_rel_semoff : kind == GREL_REPORT ? s_report_dma : 0u, off, dea);
+    if (kind == GREL_REPDMA) s_report_dma = arg;   /* A's copy: GCM_REPORT_SPU_HOLD reads it at walk time */
 }
 
 
@@ -3245,6 +3934,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
         s_dbg_scanref = getenv("GCM_SCANREF") != NULL;
         s_dbg_recdbg  = getenv("GCM_RECDBG") != NULL;
         { const char* e = getenv("GCM_METHOD_HASH"); s_mhash_on = e && *e && *e != '0'; }
+        /* fps240 P0 (2026-12-03): F240_P0=1 (and no GCM_METHOD_HASH): the method-hash
+         * call sites feed the [p0] segment counters instead (gcm_p0_word). */
+        if (!s_mhash_on) { const char* e = getenv("F240_P0"); if (e && e[0] == '1') s_mhash_on = 2; }
+        { const char* e;   /* ACUT (fps240): S0 counters and the S1 walker cuts (see gcm_acut_print) */
+          e = getenv("ACUT_COUNT");   s_acut_count = e && e[0] == '1';
+          e = getenv("ACUT_PK2");     s_acut_pk2 = e && e[0] == '1';
+          e = getenv("ACUT_SMALLPK"); s_acut_small = e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
+          e = getenv("ACUT_SYNC");    s_acut_sync = e && e[0] == '1';
+          if (s_acut_count || s_acut_pk2 || s_acut_small || s_acut_sync)
+              printf("[acut] walker: counters %s, PK2 %s, SMALLPK %s, SYNC %s (lean walk %s, stateless %s)%c",
+                     s_acut_count ? "on" : "off", s_acut_pk2 ? "on" : "off",
+                     s_acut_small == 2 ? "2-3 words" : s_acut_small ? "1-3 words" : "off", s_acut_sync ? "on" : "off",
+                     s_walk_lean ? "on" : "OFF (the cuts do nothing)", s_walk_stateless ? "yes" : "no", 10); }
+        { const char* e = getenv("ACUT_FRONT");   /* ACUT S2: the release frontier (see gcm_rel_print) */
+          s_rel_front = e && e[0] == '1';
+          { const char* w = getenv("ACUT_W");   /* ACUT S3: capture workers imply the frontier (P1 may still refuse them) */
+            if (w && atoi(w) >= 1) s_rel_front = 1; }
+          g_acut_front = s_rel_front;
+          if (s_rel_front)
+              printf("[frontier] ACUT_FRONT=1: guest-visible releases through gcm_rel_exec, inline (S2: no workers)%c", 10); }
         s_dbg_init = 1;
     }
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -3269,7 +3978,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * that does read the context (the ring-recycle heuristic) is separately guarded
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
-    if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+    if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; s_rel_state = &s_state; }
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following
@@ -3395,6 +4104,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
         /* GCM_PARK_HOLD_US: stay on the rewritten park this pass. */
         if (park_held && s_fifo_getoff == s_pk_off) { why = "parked"; break; }
         u32 w = vm_read32(ea);
+        if (__builtin_expect(s_acut_count, 0)) {   /* ACUT_COUNT: the FIFO lines this header and its data words sit on */
+            const u32 t3 = w >> 29;
+            gcm_acut_lines(ea, (t3 == 0 || t3 == 2) && (w & 3u) == 0 ? 4u + ((w >> 18) & 0x7FFu) * 4u : 4u);
+            s_acut_prev_2d = s_acut_in_2d; s_acut_in_2d = 0;
+        }
         /* Only remember offsets BELOW put -- those are positions in the
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
@@ -3417,8 +4131,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * frame split across 4 presents, layout flashing/zooming). */
             extern s32 cellGcmSetFlipCommand(u32 bufferId);
             /* LD_VTX_ASYNC: no vertex conversion outlives a flip. */
+            GCM_GPC_FENCE(GCM_GPC_FLIP);   /* gpcopy: no copy outlives a flip */
             rsx_live_draw_vtx_join();
             gcm_mhash_frame();
+            if (__builtin_expect(s_acut_count, 0)) { s_acut_h[AC_H_FLIP]++; s_acut_flips++; gcm_acut_release(); }   /* ACUT_COUNT */
             s_fifo_getoff += 4;
             /* Count the flip WORDS the title actually writes into the FIFO,
              * separately from the presents that result. When a title stops
@@ -3432,6 +4148,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c",
                           flips, 10);
               if (s_pk_log > 0) fprintf(stderr, "[gcm-flip] t=%lluus%c", ps3_qpc_us(), 10); }
+            if (__builtin_expect(s_rel_front, 0)) {
+                gcm_rel_simple(GREL_FLIPW, 0u, w, 0u, s_fifo_getoff - 4u, ea);   /* ACUT S2: the two branches below */
+            } else
             if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                 /* Queued by _cellGcmSetFlipCommand, which already did the
                  * guest-visible half of the request. */
@@ -3457,6 +4176,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             continue;
         }
 
+        if (__builtin_expect(s_acut_count, 0) && (type == 1 || (w & 3) == 2 || w == 0x00020000u)) s_acut_h[AC_H_CTRL]++;   /* ACUT_COUNT */
         if (type == 1) {                       /* JUMP: 0x20000000 | offset */
             { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
               if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
@@ -3611,7 +4331,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
             if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
                 /* LD_VTX_ASYNC: a RELEASE tells the guest the draws before it
                  * are done with their memory. */
+                GCM_GPC_FENCE(GCM_GPC_SEM);   /* gpcopy: so are the copies of their pulled images */
                 rsx_live_draw_vtx_join();
+                if (__builtin_expect(s_acut_count, 0)) { s_acut_h[AC_H_SEM]++; s_acut_w[AC_H_SEM] += count; }   /* ACUT_COUNT */
                 int sem_blocked = 0;
                 for (u32 i = 0; i < count; i++) {
                     u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
@@ -3619,6 +4341,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     u32 m = (type == 0) ? method + i * 4 : method;
                     u32 v = vm_read32(dea);
                     u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
+                    if (__builtin_expect(s_rel_front, 0) && m == 0x68u) gcm_rel_drain(GREL_DR_ACQ);   /* ACUT S2: before it reads the label */
                     { static int sn = 0; if (s_dbg_recdbg && sn++ < 12)
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
                     /* GCM_SEMALOG=1: every RELEASE, and each ACQUIRE once per (offset, value)
@@ -3632,7 +4355,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           printf("[sema] t=%llu ACQUIRE off=0x%X want 0x%08X has 0x%08X get=0x%X%c", (unsigned long long)ps3_ms_now(),
                                  s_sema_offset, v, vm_read32(la), s_fifo_getoff, 10); } }
                     if (m == 0x64u)      s_sema_offset = v;
-                    else if (m == 0x6Cu) vm_write32(la, v);
+                    else if (m == 0x6Cu) {
+                        if (__builtin_expect(s_rel_front, 0)) gcm_rel_simple(GREL_SEM, m, v, la, s_fifo_getoff, dea);   /* ACUT S2 */
+                        else vm_write32(la, v);
+                        if (__builtin_expect(s_acut_count, 0)) gcm_acut_release();   /* ACUT_COUNT */
+                        if (s_mhash_on == 2) gcm_p0_release();   /* fps240 P0 (2026-12-03): a segment end */
+                    }
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
@@ -3764,6 +4492,29 @@ static void gcm_rsx_process_fifo_unlocked(void)
                             fprintf(stderr, "[fifo-batch] MISMATCH get=0x%X method=0x%04X count=%u type=%u: %u words%c",
                                     s_fifo_getoff, method, count, type, bad, 10);
                     }
+                    /* P1: the whole packet into the walker's log and register copy (rsx_p1.inc); the guest-side
+                     * state (rsx_process_method) as the loop below. */
+                    if (__builtin_expect(g_ld_p1_on, 0) && rsx_live_draw_p1_packet(type, method, count, dea0)) {
+                        if (__builtin_expect(s_acut_count, 0)) { s_acut_h[AC_H_P1PK]++; s_acut_w[AC_H_P1PK] += count; }   /* ACUT_COUNT */
+                        if (s_acut_pk2 && s_mhash_on <= 0 && s_walk_stateless) {
+                            /* ACUT_PK2: the loop below would only hand 0x1D6C word(s) to rsx_process_method */
+                            if (type == 0 ? method <= 0x1D6Cu && 0x1D6Cu <= method + (count - 1u) * 4u : method == 0x1D6Cu) {
+                                if (type == 0) gcm_rpm(&s_state, 0x1D6Cu, vm_read32(dea0 + (0x1D6Cu - method)));
+                                else for (u32 i = 0; i < count; i++) gcm_rpm(&s_state, 0x1D6Cu, vm_read32(dea0 + i * 4u));
+                            }
+                            s_acut_pk2_pk++; s_acut_pk2_words += count;
+                        } else {
+                        u32 pm = method;
+                        for (u32 i = 0; i < count; i++, pm += step) {
+                            const u32 parg = vm_read32(dea0 + i * 4u);
+                            if (s_mhash_on > 0) gcm_mhash(pm, parg);
+                            if (!s_walk_stateless || pm == 0x1D6Cu) gcm_rpm(&s_state, pm, parg);
+                        }
+                        }
+                        g_gcm_method_ea = dea0 + (count - 1u) * 4u;
+                        s_fifo_getoff += 4 + count * 4;
+                        continue;
+                    }
                     /* W2_FIFO: a NOP / constant / program packet as one store (same register-file results) */
                     if (__builtin_expect(g_w2_fifo_act, 0) && s_walk_stateless) {
                         const u32 w2c = method == 0x0100u ? 1u : (method >= 0x1EFCu && method < 0x1F80u) ? 2u :
@@ -3777,10 +4528,25 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         }
                     }
                     s_fifo_batch_pk++; s_fifo_batch_words += count;
+                    if (__builtin_expect(s_acut_count, 0)) {   /* ACUT_COUNT (+ the END words: draws) */
+                        s_acut_h[AC_H_BATCH]++; s_acut_w[AC_H_BATCH] += count;
+                        if (type == 0 ? method <= 0x1808u && 0x1808u <= method + (count - 1u) * 4u : method == 0x1808u)
+                            for (u32 i = 0; i < count; i++)
+                                if ((type != 0 || method + i * 4u == 0x1808u) && !vm_read32(dea0 + i * 4u)) s_acut_ends++;
+                    }
                     if (__builtin_expect(g_w2_pkstats, 0)) g_w2_pk[w2_pk_class(method)][3]++;   /* W2_PKSTATS */
                     if (s_fifo_batch_verify && (s_fifo_batch_pk & 4095u) == 0)
                         fprintf(stderr, "[fifo-batch] %llu packets, %llu words batched; %llu mismatching packets%c",
                                 s_fifo_batch_pk, s_fifo_batch_words, s_fifo_batch_bad, 10);
+                    /* fps240 RSX-CUT1 (RSX_DSP_BATCH=1): hoist P1=0 FIFO bursts without 0x1D6C */
+                    if (!__builtin_expect(g_ld_p1_on, 0) && s_walk_stateless && s_mhash_on <= 0 &&
+                        !(type == 0 ? (method <= 0x1D6Cu && 0x1D6Cu <= method + (count - 1u) * 4u) : (method == 0x1D6Cu)) &&
+                        rsx_live_draw_w2_burst_be(type, method, count, dea0)) {
+                        extern u32 g_gcm_method_ea;
+                        g_gcm_method_ea = dea0 + (count - 1u) * 4u;
+                        s_fifo_getoff += 4 + count * 4;
+                        continue;
+                    }
                     u32 m = method;
                     for (u32 i = 0; i < count; i++, m += step) {
                         const u32 dea = dea0 + i * 4u;
@@ -3789,8 +4555,32 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         if (s_mhash_on > 0) gcm_mhash(m, arg);
                         rsx_live_draw_method(m, arg);
                         if (!s_walk_stateless || m == 0x1D6Cu)
-                            rsx_process_method(&s_state, m, arg);
+                            gcm_rpm(&s_state, m, arg);
                     }
+                    s_fifo_getoff += 4 + count * 4;
+                    continue;
+                }
+            }
+            /* ACUT_SMALLPK (S1 L2, see gcm_acut_print's comment): a 1-3 word packet of ordinary words as one P1 log entry,
+             * with the batch path's gates; the guest-side words (rsx_process_method, the method hash) as the P1 path above. */
+            if (s_acut_small && __builtin_expect(g_ld_p1_on, 0) && s_walk_lean && subch == 0 && count && count < 4u &&
+                count >= (u32)s_acut_small && gcm_fifo_batch_on()) {
+                const u32 io0 = s_fifo_getoff + 4u, io1 = io0 + (count - 1u) * 4u;
+                const u32 dea0 = (io0 >> 20) == (io1 >> 20) &&
+                                 !gcm_packet_has_special(type, method, count) ? gcm_io2ea(io0) : 0u;
+                if (dea0 && rsx_live_draw_p1_small(type, method, count, dea0)) {
+                    extern u32 g_gcm_method_ea;
+                    const u32 step = type == 0 ? 4u : 0u;
+                    u32 pm = method;
+                    for (u32 i = 0; i < count; i++, pm += step)
+                        if (s_mhash_on > 0 || !s_walk_stateless || pm == 0x1D6Cu) {
+                            const u32 parg = vm_read32(dea0 + i * 4u);
+                            if (s_mhash_on > 0) gcm_mhash(pm, parg);
+                            if (!s_walk_stateless || pm == 0x1D6Cu) gcm_rpm(&s_state, pm, parg);
+                        }
+                    g_gcm_method_ea = dea0 + (count - 1u) * 4u;
+                    s_acut_small_pk++; s_acut_small_words += count;
+                    if (__builtin_expect(s_acut_count, 0)) { s_acut_h[AC_H_SMALL]++; s_acut_w[AC_H_SMALL] += count; }
                     s_fifo_getoff += 4 + count * 4;
                     continue;
                 }
@@ -3802,11 +4592,32 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 for (u32 i = 0; i < count; i++) { dl = gcm_io2ea(s_fifo_getoff + 4 + i * 4); if (!dl) { ok = 0; break; } }
                 if (ok && rsx_live_draw_w2_nop(count, vm_read32(dl))) {
                     extern u32 g_gcm_method_ea;
+                    if (__builtin_expect(s_acut_count, 0)) { s_acut_h[AC_H_OTHER]++; s_acut_w[AC_H_OTHER] += count; }   /* ACUT_COUNT */
                     if (s_mhash_on > 0) for (u32 i = 0; i < count; i++) gcm_mhash(method, vm_read32(gcm_io2ea(s_fifo_getoff + 4 + i * 4)));
                     g_gcm_method_ea = dl;
                     s_fifo_getoff += 4 + count * 4;
                     continue;
                 }
+            }
+            /* fps240 RSX-CUT2 (RSX_DSP_BATCH=1): hoist P1=0 1-3 word packets too */
+            if (!__builtin_expect(g_ld_p1_on, 0) && s_walk_lean && s_walk_stateless && subch == 0 &&
+                count && count < 4u && s_mhash_on <= 0 && !s_acut_count) {
+                const u32 io0 = s_fifo_getoff + 4u, io1 = io0 + (count - 1u) * 4u;
+                const int has_1d6c = (type == 0) ? (method <= 0x1D6Cu && 0x1D6Cu <= method + (count - 1u) * 4u)
+                                                 : (method == 0x1D6Cu);
+                const u32 dea0 = !has_1d6c && (io0 >> 20) == (io1 >> 20) &&
+                                 !gcm_packet_has_special(type, method, count) ? gcm_io2ea(io0) : 0u;
+                if (dea0 && rsx_live_draw_w2_burst_be(type, method, count, dea0)) {
+                    extern u32 g_gcm_method_ea;
+                    g_gcm_method_ea = dea0 + (count - 1u) * 4u;
+                    s_fifo_getoff += 4 + count * 4;
+                    continue;
+                }
+            }
+            if (__builtin_expect(s_acut_count, 0)) {   /* ACUT_COUNT: the per-word path, by kind; 2D bursts */
+                const int k = subch ? AC_H_SUB : count && gcm_packet_has_special(type, method, count) ? AC_H_SYNC : AC_H_LEAN;
+                s_acut_h[k]++; s_acut_w[k] += count;
+                if (subch) { if (!s_acut_prev_2d) s_acut_2d_bursts++; s_acut_in_2d = 1; }
             }
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
@@ -3818,10 +4629,35 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     extern u32 g_gcm_method_ea;
                     const u32 arg = vm_read32(dea);
                     g_gcm_method_ea = dea;
+                    if (__builtin_expect(s_acut_count, 0) && m == 0x1808u && !arg) s_acut_ends++;   /* ACUT_COUNT: a draw */
                     if (s_mhash_on > 0) gcm_mhash(m, arg);
                     rsx_live_draw_method(m, arg);
                     if (!s_walk_stateless || m == 0x1D6Cu)
-                        rsx_process_method(&s_state, m, arg);
+                        gcm_rpm(&s_state, m, arg);
+                    continue;
+                }
+                /* ACUT_SYNC (S1 L3): reference / label release / report DMA on subchannel 0 under the lean walk: the calls
+                 * the full path below makes for these words there, in its order, without its diagnostic gates (the lean
+                 * walk is on only when GCM_VAL_WATCH / GCM_SUBCH_GATE / GCM_OBJDBG / RSX_LIVE_FEED_DBG are off, the live
+                 * engine on and the draw engine off; GCM_SUBCH7 / GCM_SUBCH1_2D only act on other subchannels). */
+                if (s_acut_sync && s_walk_lean && subch == 0 && (m == 0x50u || m == 0x1D70u || m == 0x1D74u || m == 0x1A8u)) {
+                    extern u32 g_gcm_method_ea;
+                    const u32 arg = vm_read32(dea);
+                    g_gcm_method_ea = dea;
+                    if (s_mhash_on > 0) gcm_mhash(m, arg);
+                    rsx_live_draw_method(m, arg);
+                    if (m != 0x1A8u) {
+                        if (__builtin_expect(g_p1_gpc_on, 0)) rsx_live_draw_p1_gpc_fence(m == 0x50u ? GCM_GPC_REF : GCM_GPC_LABEL);
+                        rsx_live_draw_vtx_join();
+                        if (__builtin_expect(s_acut_count, 0)) gcm_acut_release();   /* ACUT_COUNT */
+                    }
+                    if (__builtin_expect(s_rel_front, 0)) gcm_rel_word(m, arg, dea, s_fifo_getoff);   /* ACUT S2: the 3 lines below */
+                    else {
+                        gcm_rpm(&s_state, m, arg);
+                        if (m == 0x50u) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
+                        else if (m == 0x1A8u) s_report_dma = arg;
+                    }
+                    s_acut_sync_words++;
                     continue;
                 }
                 /* GCM_SET_USER_COMMAND is method 0xEB00, which this decode
@@ -3837,7 +4673,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                               m, vm_read32(dea)); }
                 if (subch == 7 && m == 0x0B00u) {
                     extern void rsx_raise_user_cmd(u32 arg);
+                    if (__builtin_expect(s_acut_count, 0)) gcm_acut_release();   /* ACUT_COUNT */
+                    GCM_GPC_FENCE(GCM_GPC_USER);   /* gpcopy */
                     rsx_live_draw_vtx_join();   /* LD_VTX_ASYNC */
+                    if (__builtin_expect(s_rel_front, 0)) {   /* ACUT S2: the two calls below */
+                        gcm_rel_simple(GREL_USER7, 0x0B00u, vm_read32(dea), 0u, s_fifo_getoff, dea);
+                        continue;
+                    }
                     rsx_raise_user_cmd(vm_read32(dea));
                     /* A title that registered its handler with the HLE
                      * cellGcmSetUserHandler has no lv2 interrupt thread
@@ -3948,140 +4790,60 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * the draw-engine call above does. */
                 { const u32 mfull = (subch << 13) | m;
                 if (mfull == 0xEB00u || mfull == 0xEB04u) {
+                    if (__builtin_expect(s_acut_count, 0)) gcm_acut_release();   /* ACUT_COUNT */
+                    GCM_GPC_FENCE(GCM_GPC_USER);   /* gpcopy */
                     rsx_live_draw_vtx_join();   /* LD_VTX_ASYNC */
-                    cellGcmQueueUserCommand(vm_read32(dea));
+                    if (__builtin_expect(s_rel_front, 0)) gcm_rel_simple(GREL_USERQ, mfull, vm_read32(dea), 0u, s_fifo_getoff, dea);   /* ACUT S2 */
+                    else cellGcmQueueUserCommand(vm_read32(dea));
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
+                    if (__builtin_expect(s_acut_count, 0)) { s_acut_flips++; gcm_acut_release(); }   /* ACUT_COUNT */
+                    GCM_GPC_FENCE(GCM_GPC_FLIP);   /* gpcopy */
                     rsx_live_draw_vtx_join();   /* LD_VTX_ASYNC */
                     if (s_pk_log > 0) fprintf(stderr, "[gcm-flip] t=%lluus%c", ps3_qpc_us(), 10);
                     gcm_mhash_frame();
-                    cellGcmSetFlipCommand(vm_read32(dea) & 7u);
+                    if (__builtin_expect(s_rel_front, 0)) gcm_rel_simple(GREL_FLIPM, mfull, vm_read32(dea), 0u, s_fifo_getoff, dea);   /* ACUT S2 */
+                    else cellGcmSetFlipCommand(vm_read32(dea) & 7u);
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
                     /* LD_VTX_ASYNC: a reference, a back-end or texture-read
                      * label release and a report each show the guest how far
                      * the RSX has got: no conversion may still be pending
                      * (except at a ZPASS report: gcm_report_needs_vtx_join). */
+                    /* gpcopy: the same words wait for every posted copy -- every report too (ZPASS included: a
+                     * guest-visible write SPU code may poll). */
+                    if (__builtin_expect(g_p1_gpc_on, 0) && (m == 0x50u || m == 0x1D70u || m == 0x1D74u || m == 0x1800u))
+                        rsx_live_draw_p1_gpc_fence(m == 0x50u ? GCM_GPC_REF : m == 0x1800u ? GCM_GPC_REPORT : GCM_GPC_LABEL);
                     if (m == 0x50u || m == 0x1D70u || m == 0x1D74u ||
                         (m == 0x1800u && gcm_report_needs_vtx_join(vm_read32(dea))))
                         rsx_live_draw_vtx_join();
-                    rsx_process_method(&s_state, m, vm_read32(dea));
-                    /* NV406E_SET_REFERENCE: queue the fence value for PACED
-                     * publication (gcm_ref_publish below) instead of letting a
-                     * later fence in the same batch overwrite it. */
-                    if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
-                    /* NV4097_GET_REPORT: (type << 24) | offset into the report
-                     * area. Sample counts are not measured, so a ZPASS query
-                     * reports "visible" -- the conservative answer; reading 0
-                     * tells the title every queried object is occluded. */
-                    if (m == 0x1A8) s_report_dma = vm_read32(dea);
-                    /* GCM_ZPASS_INC=<n>: the ZPASS counter accumulates n per
-                     * GET_REPORT (every query "sees" n more samples) and
-                     * CLEAR_REPORT_VALUE (0x17C8, type 1) resets it, as the RSX
-                     * counter does; a title that subtracts two reports otherwise
-                     * reads 0, "occluded". A probe until samples are counted. */
-                    static long s_zinc = -1; static u32 s_zcount;
-                    if (s_zinc < 0) { const char* e = getenv("GCM_ZPASS_INC"); s_zinc = e ? atol(e) : 0; }
-                    if (m == 0x17C8 && vm_read32(dea) == 1u) {
-                        s_zcount = 0;
-                        { static int zc = 0; if (s_zinc && zc++ < 4) printf("[zpass] CLEAR_REPORT_VALUE zpass%c", 10); }
-                    }
-                    if (m == 0x1800) {
-                        const u32 v = vm_read32(dea), off = v & 0xFFFFFFu, idx = off / 16u;
-                        if (s_zinc && (v >> 24) == 1u) s_zcount += (u32)s_zinc;
-                        /* GCM_ZPASS_INC=-1: every query reads 0 (an A/B of "occluded") */
-                        u32 val = (v >> 24) == 1u ? (s_zinc < 0 ? 0u : s_zinc ? s_zcount : 0xFFFFu) : 0u;
-                        /* GCM_ZPASS_OCC_AB=1 (a ceiling test): every ZPASS query reads 0
-                         * ("occluded") in every other [draws] window (g_ld_zocc_on). */
-                        { extern volatile int g_ld_zocc_on; if (g_ld_zocc_on && (v >> 24) == 1u) val = 0u; }
-                        const u64 ts = gcm_report_timestamp();
-                        { extern volatile long g_gcm_report_count; g_gcm_report_count++; }
-                        const int main_mem = s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u;
-                        { /* GCM_REPORTLOG=<n>: the first n reports (default 6), with the time. */
-                          static long rn = 0, rmax = -1;
-                          if (rmax < 0) { const char* e = getenv("GCM_REPORTLOG"); rmax = e ? atol(e) : 6; }
-                          if (rn++ < rmax) printf("[GET_REPORT] t=%lluus type=%u off=0x%X dma=0x%08X%c",
-                                                  ps3_qpc_us(), v >> 24, off, s_report_dma, 10);
-                          /* GCM_PARK_LOG=1: the reports the SPU side acts on (not the
-                           * ~800 ZPASS counts a frame), with the park lines. */
-                          if (s_pk_log < 0) gcm_park_env();
-                          if (s_pk_log > 0) {
-                              const u32 rea = main_mem ? gcm_io2ea(off) : 0;
-                              const int ring = rea && rea >= s_pk_ring_lo && rea < s_pk_ring_hi;
-                              if ((v >> 24) != 1u || ring)
-                                  fprintf(stderr, "[gcm-rep] t=%lluus type=%u off=0x%X ring=%d%c",
-                                          ps3_qpc_us(), v >> 24, off, ring, 10);
-                          }
-                          /* GCM_REPORTFF=1: a GET_REPORT word still 0xFFFFFFFF (a placeholder
-                           * not patched yet): where it is, its neighbours, and what the same
-                           * word holds when the next reports go by. */
-                          static int ff = -1; static u32 ff_ea[8]; static int ff_n;
-                          if (ff < 0) ff = getenv("GCM_REPORTFF") ? 1 : 0;
-                          if (ff) {
-                              for (int k = 0; k < ff_n; k++)
-                                  printf("[reportff] later ea=0x%08X now 0x%08X%c", ff_ea[k], vm_read32(ff_ea[k]), 10);
-                              ff_n = 0;
-                              if (v == 0xFFFFFFFFu) {
-                                  printf("[reportff] get=0x%X ea=0x%08X:", s_fifo_getoff, dea);
-                                  for (int k = -8; k <= 8; k++) printf(" %08X", vm_read32(dea + 4u * (u32)k));
-                                  printf("%c", 10);
-                                  if (ff_n < 8) ff_ea[ff_n++] = dea;
-                                  const u32 tea = gcm_io2ea(off);
-                                  printf("[reportff] target ea=0x%08X before:", tea);
-                                  for (int k = -4; k < 8; k++) printf(" %08X", tea ? vm_read32((tea & ~3u) + 4u * (u32)k) : 0u);
-                                  printf("%c", 10);
-                              }
-                          } }
-                        /* GCM_REPORT_VALIDATE (default on; =0 off): a report whose
-                         * type is not one the RSX has (1-5: ZPASS, ZCULL stats) or
-                         * whose offset is not 16-byte aligned is not written. God of
-                         * War: Ascension's command words for reports are patched in
-                         * place, and the walker read one still holding a placeholder
-                         * (type 0xFF, offset 0xFFEECF): the 16-byte report went to
-                         * IO 0xFFEECF -> 0x11FFEECF, inside the SPU job builder's
-                         * staging buffer, and the next module-216 job list carried a
-                         * timestamp as a DMA element (the in-game freeze). */
-                        static int s_rep_val = -1;
-                        if (s_rep_val < 0) { const char* e = getenv("GCM_REPORT_VALIDATE"); s_rep_val = !(e && e[0] == '0'); }
-                        const u32 rtype = v >> 24;
-                        const int rep_bad = s_rep_val && (rtype < 1u || rtype > 5u || (off & 15u));
-                        if (rep_bad) {
-                            static int bn = 0;
-                            if (bn < 16 && ++bn)
-                                printf("[GET_REPORT] skipped: type=%u off=0x%06X (not a report the RSX writes) get=0x%X%c",
-                                       rtype, off, s_fifo_getoff, 10);
-                        } else if (main_mem) {
-                            /* CellGcmReportData, big-endian: u64 timer, u32 value, u32 padding. */
-                            const u32 rea = gcm_io2ea(off);
-                            if (s_rd_on < 0) gcm_rd_init();   /* OCCL_RDIAG */
-                            if (rea) {
-                                /* OCCL=1 (rsx_live_draw.c): a bank report's value word is the true count of
-                                 * its query, written when the query has resolved; here 0xFFFF, or the word left
-                                 * as it is (it holds the slot's previous true count). Off: g_occl_apply = 0. */
-                                int wv = 1;
-                                { extern volatile int g_occl_apply;
-                                  if (g_occl_apply && rtype == 1u) {
-                                      extern int rsx_live_draw_occl_get(u32 off, u32 rea, u32* val);
-                                      u32 ov = val;
-                                      const int r = rsx_live_draw_occl_get(off, rea, &ov);
-                                      if (r == 0) wv = 0; else if (r > 0) val = ov;
-                                  } }
-                                vm_write32(rea, (u32)(ts >> 32));
-                                vm_write32(rea + 4u, (u32)ts);
-                                if (wv) vm_write32(rea + 8u, val);
-                                vm_write32(rea + 12u, 0u);
-                                if (s_rd_on > 0) gcm_rd_write(rea);
-                            } else { static int un = 0; if (un < 4 && ++un) printf("[GET_REPORT] main-memory offset 0x%X is not IO-mapped%c", off, 10); }
-                        } else if (idx < CELL_GCM_MAX_REPORT_COUNT) {
-                            s_report_data[idx].timestamp = ts;
-                            s_report_data[idx].value = val;
-                        }
-                        /* SPU code polls these reports (a Wws job list's RSX
-                         * barrier): let the SPURS kernel look again now. */
-                        { extern void spurs_external_event(void); spurs_external_event(); }
+                    if (__builtin_expect(s_acut_count, 0) && (m == 0x50u || m == 0x1D70u || m == 0x1D74u || m == 0x1800u))
+                        gcm_acut_release();   /* ACUT_COUNT */
+                    if (__builtin_expect(s_rel_front, 0) &&
+                        (m == 0x50u || m == 0x1D70u || m == 0x1D74u || m == 0x1A8u || m == 0x17C8u || m == 0x1800u)) {
+                        gcm_rel_word(m, vm_read32(dea), dea, s_fifo_getoff);   /* ACUT S2: the calls below, for these words */
+                    } else {
+                        gcm_rpm(&s_state, m, vm_read32(dea));
+                        /* NV406E_SET_REFERENCE: queue the fence value for PACED
+                         * publication (gcm_ref_publish below) instead of letting a
+                         * later fence in the same batch overwrite it. */
+                        if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
+                        /* NV4097_GET_REPORT: (type << 24) | offset into the report
+                         * area. Sample counts are not measured, so a ZPASS query
+                         * reports "visible" -- the conservative answer; reading 0
+                         * tells the title every queried object is occluded. */
+                        if (m == 0x1A8) s_report_dma = vm_read32(dea);
+                        /* GCM_ZPASS_INC, CLEAR_REPORT_VALUE and GET_REPORT: moved, unchanged, into gcm_report_zinc /
+                         * gcm_report_clear / gcm_report_get (ACUT S2's executor runs them too). */
+                        gcm_report_zinc();
+                        if (m == 0x17C8 && vm_read32(dea) == 1u) gcm_report_clear();
+                        if (m == 0x1800) gcm_report_get(vm_read32(dea), dea, s_report_dma, s_fifo_getoff);
                     }
                 } else {
                     /* LD_VTX_ASYNC: 2D blits and inline transfers write guest
                      * memory, which may hold vertices a queued draw reads. */
+                    if (__builtin_expect(s_rel_front, 0)) gcm_rel_drain(GREL_DR_2D);   /* ACUT S2: a full barrier */
+                    GCM_GPC_FENCE(GCM_GPC_2D);   /* gpcopy: ...or a posted copy reads */
                     rsx_live_draw_vtx_join();
+                    if (__builtin_expect(s_acut_count, 0)) s_acut_2d[subch & 7u]++;   /* ACUT_COUNT */
                     gcm_2d_method(subch, m, vm_read32(dea));
                 }
                 }
@@ -4096,7 +4858,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
     /* LD_VTX_ASYNC: the pass ends with every vertex conversion done, before
      * the GET/drained publication below and before anything outside the
      * walker (vblank, flip handlers, guest polls) can look. */
+    GCM_GPC_FENCE(GCM_GPC_PASS);   /* gpcopy: every copy done too (GET, references, a park, handlers next) */
     rsx_live_draw_vtx_join();
+    /* P1 (p1fix): labels no longer hand A's records over; the pass end does (A may park next). */
+    if (__builtin_expect(g_ld_p1_on, 0)) rsx_live_draw_p1_kick();
+    /* ACUT S2: every queued release runs before GET, the references, a park or a handler (after the kick: in S3 the
+     * workers' ring room waits on the recorder, which waits on A's publication). S2: the queue is always empty. */
+    if (__builtin_expect(s_rel_front, 0)) gcm_rel_drain(GREL_DR_PASS);
 
     /* Walker watchdog. Everything above recovers from a *recognised* stall --
      * a branch we cannot take, a park the title abandoned. A walker that stops

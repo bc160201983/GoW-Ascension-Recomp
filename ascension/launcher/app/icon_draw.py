@@ -555,12 +555,13 @@ def fight_set(style, keymap=None):
 
 # The orange 'press a button' stones in the world (one texture, 4 cells: circle, cross, triangle, square). The
 # clean stones come from button-icons/source/fight/<hash>.png (4x). The game draws the cells as stored (user's
-# screenshot 2026-12-11: a turned B showed sideways), so letters are upright; only the PS triangle keeps pointing right.
+# screenshot 2026-12-11: a turned B showed sideways), so circle/square letters are upright; user 2026-12-17: A and Y
+# showed sideways, so the Xbox A/Y cells are stored turned like the game's own right-pointing triangle (keyboard: not yet).
 STONES = '5a6cd2cf665201d0'
 STONE_CELLS = ('circle', 'cross', 'triangle', 'square')
 
 
-def stones(labels, font_path, shapes=False):
+def stones(labels, font_path, shapes=False, turn_ay=False):
     """labels: 4 texts (or PS shape names when shapes=True), one per cell; 1024x256 (2x the game's size)."""
     bg = Image.open(FIGHT_DIR / f'{STONES}.png').convert('RGBA')
     W, H = bg.size
@@ -573,8 +574,9 @@ def stones(labels, font_path, shapes=False):
             m, fs = _shape_mask((cw, H), t, box)
         else:
             m, fs = _fit_mask((cw, H), t, font_path, box)
-        if shapes:
-            m = m.rotate(-90)                               # the PS triangle points right on these stones (as the game's own)
+        if shapes or (turn_ay and STONE_CELLS[i] in ('cross', 'triangle')):
+            m = m.rotate(-90)                               # the game turns the cross/triangle stones a quarter turn (its own
+                                                            # triangle is stored pointing right), so store those letters turned too
         cell.paste(m, (0, 0))
         full = Image.new('L', (W, H), 0)
         full.paste(cell, (i * cw, 0))
@@ -591,7 +593,7 @@ def stones(labels, font_path, shapes=False):
 def stones_set(style, keymap=None):
     try:
         if style == 'xbox':
-            return {STONES: stones([XBOX_NAMES[c] for c in STONE_CELLS], SERIF)}
+            return {STONES: stones([XBOX_NAMES[c] for c in STONE_CELLS], SERIF, turn_ay=True)}
         if style == 'ps':
             return {STONES: stones(list(STONE_CELLS), SERIF, shapes=True)}
         labels = []

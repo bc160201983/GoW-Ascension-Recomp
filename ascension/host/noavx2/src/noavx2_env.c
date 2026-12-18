@@ -19,20 +19,17 @@
 #error "noavx2_env.c belongs to the noavx2 build only"
 #endif
 
+/* Only AVX-512 / wip kernel files remain forced off: COMB EDGE driver (NEXEC_INLINE/NCONV/NCONV_DEC_EXT),
+ * n218/EDGE_HLE, wave2, gen6/nj200l, n301_fast are compiled to pure SSE4.2 via na_avx2emu.h; W2_IDX has a
+ * native SSE4.1 pass; LD_VTX_FAST/F240_CUT/N210_FAST/N201_DATOM/P1 have zero AVX2 under PS3_NO_AVX2. */
 static const char* const s_force[][2] = {
-    { "NEXEC_INLINE", "0" },    /* COMB: EDGE geometry by the native driver (host/comb/spu/nd/drv/game: AVX2) */
-    { "NCONV", "0" },
-    { "W2_IDX", "0" },          /* kit w2_idx16_pass (AVX2; its own check is off under PS3_NO_AVX2 too) */
-    { "EDGE_HLE", "0" },        /* n218_hle.c calls the AVX2 natives directly */
-    { "SPU_NATIVE", "218:D158,226:4030" },   /* only the natives with no AVX2/FMA */
-    { "LD_VTX_FAST", "0" },     /* kit rsx_vertex_compact.c (AVX2+FMA; its check is off under PS3_NO_AVX2 too) */
-    { "SPU_NXF", "0" },         /* wip/kern/nx_fast_kern.c: 330/329 entries by spu_register_function (not SPU_NATIVE) */
-    { "SPU_FRAG_NATIVE", "0" }, /* wip/frag/n310_frag.c: 310/330 entries by spu_register_function */
-    { "EDGE_KERN_LIGHT", "0" }, /* wip/kern/k218_light2.c (registered natives; SPU_NATIVE filters them too) */
-    { "EDGE_KERN_MISC", "0" },  /* wip/kern/k218_misc.c (same) */
-    { "SPU_N301_FAST", "0" },   /* wip/frag301/n301_fast.c (same) */
-    { "GEN6_NATIVE", "0" },     /* natives/gen6 (own CPU check too; off here so the log says so on any CPU) */
-    { "NJ200L", "0" },
+    { "SPU_NXF", "0" },         /* wip/kern/nx_fast_kern.c (AVX-512/AVX2; COMB handles 305/316/329/330) */
+    { "SPU_NXF_AB", "0" },      /* prevent A/B registration of nx_fast_kern.c */
+    { "SPU_FRAG_NATIVE", "0" }, /* wip/frag/n310_frag.c (AVX-512/AVX2; COMB handles 310/330) */
+    { "EDGE_KERN_LIGHT", "0" }, /* wip/kern/k218_light2.c (16-lane AVX-512) */
+    { "EDGE_KERN_MISC", "0" },  /* wip/kern/k218_misc.c (AVX-512 duplicate of n218_agent4) */
+    { "EDGE_KERN_AB", "0" },    /* prevent A/B registration of k218_light2/k218_misc/nx_fast_kern */
+    { "SPU_N301_FAST", "0" },   /* wip/frag301/n301_fast.c (FMA-only fast pass; delegates to SSE4.2 x-form) */
     { NULL, NULL }
 };
 
@@ -67,8 +64,8 @@ static void noavx2_env_init(void)
     const DWORD f = GetEnvironmentVariableA("NA_NO_FMA3", b, sizeof b);
     const int nofma3 = f > 0 && f < sizeof b && b[0] == '1';
     if (nofma3) _set_FMA3_enable(0);
-    fprintf(stderr, "[noavx2] fallback build for CPUs without AVX2/FMA (SSE4.2): %s; UCRT FMA3 %s\n",
-            keep ? "switches NOT forced (NA_KEEP_SWITCHES=1)" : "AVX2-only switches forced off",
+    fprintf(stderr, "[noavx2] SSE4.2 build (COMB/EDGE/wave2/gen6 SSE4.2 natives active): %s; UCRT FMA3 %s\n",
+            keep ? "switches NOT forced (NA_KEEP_SWITCHES=1)" : "AVX-512 wip kernels forced off",
             nofma3 ? "off (NA_NO_FMA3=1)" : "as the CPU has it");
 }
 #pragma section(".CRT$XCN", read)

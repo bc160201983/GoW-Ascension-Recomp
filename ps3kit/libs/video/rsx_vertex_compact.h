@@ -125,6 +125,14 @@ void rsx_vertex_fetch_plan_init(
 void rsx_vertex_fetch_plan_prepare(
     rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count);
 
+/* fps240 cuts (2026-12-03): _prepare when the caller knows the span of the
+ * ordinary (frequency 0/1) attributes' elements: span_first / span_last must be
+ * the min / max of (vertex_id + base_index) & 0xFFFFF over refs[0..count)
+ * (count > 0) -- a range-form draw's run, which needs no scan. */
+void rsx_vertex_fetch_plan_prepare_span(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    u32 span_first, u32 span_last);
+
 /* Fetch one compact vertex in layout order.  Disabled attributes use their
  * RSX current/default value.  Enabled non-position attributes retain the
  * legacy fallback-to-default behavior on an unsupported/invalid fetch; an

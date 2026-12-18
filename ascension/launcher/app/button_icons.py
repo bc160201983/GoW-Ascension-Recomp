@@ -9,21 +9,23 @@ they show those pictures after keyboard use and the controller ones after contro
 each keyboard picture has the size of its controller twin: the xbox/ or playstation/ folder, one of which is then
 always in LD_TEX_PACK)."""
 
+import ctypes
+import hashlib
 import json
 import mmap
+import shutil
+import sys
 from pathlib import Path
 
 from .config import CONFIG_DIR
 from .i18n import tr
-
-import hashlib
-import shutil
 
 XBOX_ICONS = Path(__file__).resolve().parent.parent / 'button-icons' / 'xbox'
 PS_ICONS = XBOX_ICONS.parent / 'playstation'
 KEYBOARD_DIR = CONFIG_DIR / 'button-icons'
 MULTI_MARK = b'folder(s); memory for decoded files'
 ALT_MARK = b'second pictures (shown after keyboard use)'
+ALT2_MARK = b'third pictures (auto controller icons)'
 DRAW_VERSION = '5'   # bump when app/icon_draw.py's keyboard pictures change
 _cache = {}
 
@@ -55,8 +57,9 @@ def exe_reads_icons(exe, mark=MULTI_MARK):
         return False
     _cache[key] = found
     try:
+        prefix = f'{path.resolve()}|{st.st_size}|{int(st.st_mtime)}'
         data = {k: v for k, v in (data if isinstance(data, dict) else {}).items()
-                if not k.startswith(str(path.resolve()) + '|')}
+                if not k.startswith(str(path.resolve()) + '|') or k.startswith(prefix)}
         data[key] = found
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(data), encoding='utf-8')
@@ -91,11 +94,92 @@ def keyboard_icons(keymap):
     return folder
 
 
+def detect_controller_style():
+    """Fallback launch-time controller detection for older builds without runtime ALT2 switching.
+    Returns 'ps' if a Sony HID controller is attached (or no pad), 'xbox' if a Microsoft/XInput pad is attached."""
+    if sys.platform != 'win32':
+        return 'ps'
+    try:
+        user32 = ctypes.windll.user32
+
+        class _RAWINPUTDEVICELIST(ctypes.Structure):
+            _fields_ = [('hDevice', ctypes.c_void_p), ('dwType', ctypes.c_uint32)]
+
+        class _RID_DEVICE_INFO_HID(ctypes.Structure):
+            _fields_ = [('dwVendorId', ctypes.c_uint32), ('dwProductId', ctypes.c_uint32),
+                        ('dwVersionNumber', ctypes.c_uint32), ('usUsagePage', ctypes.c_uint16),
+                        ('usUsage', ctypes.c_uint16)]
+
+        class _RID_DEVICE_INFO_UNION(ctypes.Union):
+            _fields_ = [('hid', _RID_DEVICE_INFO_HID), ('_pad', ctypes.c_byte * 32)]
+
+        class _RID_DEVICE_INFO(ctypes.Structure):
+            _fields_ = [('cbSize', ctypes.c_uint32), ('dwType', ctypes.c_uint32), ('u', _RID_DEVICE_INFO_UNION)]
+
+        count = ctypes.c_uint32(0)
+        sz = ctypes.sizeof(_RAWINPUTDEVICELIST)
+        if user32.GetRawInputDeviceList(None, ctypes.byref(count), sz) == 0 and count.value > 0:
+            buf = (_RAWINPUTDEVICELIST * count.value)()
+            got = user32.GetRawInputDeviceList(buf, ctypes.byref(count), sz)
+            if got != 0xFFFFFFFF:
+                found_ps = found_xbox = False
+                for i in range(got):
+                    if buf[i].dwType != 2:   # RIM_TYPEHID
+                        continue
+                    info = _RID_DEVICE_INFO()
+                    info.cbSize = ctypes.sizeof(info)
+                    isz = ctypes.c_uint32(info.cbSize)
+                    if user32.GetRawInputDeviceInfoW(buf[i].hDevice, 0x2000000B, ctypes.byref(info), ctypes.byref(isz)) != 0xFFFFFFFF:
+                        hid = info.u.hid
+                        if hid.usUsagePage == 1 and hid.usUsage in (4, 5):
+                            if hid.dwVendorId == 0x054C:
+                                found_ps = True
+                            elif hid.dwVendorId == 0x045E:
+                                found_xbox = True
+                if found_ps and not found_xbox:
+                    return 'ps'
+                if found_xbox and not found_ps:
+                    return 'xbox'
+                if found_ps:
+                    return 'ps'
+    except Exception:   # noqa: BLE001
+        pass
+    for dll in ('xinput1_4.dll', 'xinput9_1_0.dll'):
+        try:
+            xi = ctypes.windll.LoadLibrary(dll)
+            buf = (ctypes.c_byte * 16)()
+            for port in range(4):
+                if xi.XInputGetState(port, buf) == 0:
+                    return 'xbox'
+            break
+        except OSError:
+            continue
+    return 'ps'
+
+
 def environment(s, env, exe, status=lambda m: None):
-    """Puts the icons' folder in front of LD_TEX_PACK in `env` (in memory only) when Xbox icons are ticked, and
-    the keyboard pictures in LD_TEX_PACK_ALT when keyboard icons are ticked."""
-    xbox = str(s.get('xbox_icons', '0')) == '1' and XBOX_ICONS.is_dir()
+    """Configures button icon texture packs in `env` (in memory only):
+    - xbox_icons == 'auto': live 3-way switching (PlayStation / Xbox / Keyboard) on builds with ALT2_MARK,
+      or launch-time HID/XInput controller detection on older builds.
+    - xbox_icons == '1': Xbox icons (+ optional keyboard icons in LD_TEX_PACK_ALT).
+    - xbox_icons == '0': PlayStation icons (+ optional keyboard icons in LD_TEX_PACK_ALT)."""
+    mode = str(s.get('xbox_icons', 'auto'))
+    if mode not in ('auto', '0', '1'):
+        mode = 'auto'
     keys = str(s.get('keyboard_icons', '1')) == '1' and XBOX_ICONS.is_dir()
+    auto_live = (mode == 'auto' and XBOX_ICONS.is_dir() and PS_ICONS.is_dir()
+                 and exe_reads_icons(exe) and exe_reads_icons(exe, ALT2_MARK))
+    if auto_live:
+        env.setdefault('PS3_BTN_PAD_STYLE', 'auto')
+        kb = keyboard_icons(s.get('keymap') or {}) if (keys and exe_reads_icons(exe, ALT_MARK)) else None
+        if kb:
+            env['LD_TEX_PACK_ALT'] = str(kb)
+        env['LD_TEX_PACK_ALT2'] = str(XBOX_ICONS)
+        pack = env.get('LD_TEX_PACK', '')
+        env['LD_TEX_PACK'] = str(PS_ICONS) + ('|' + pack if pack else '')
+        return
+    xbox = ((mode == '1') or (mode == 'auto' and detect_controller_style() == 'xbox')) and XBOX_ICONS.is_dir()
+    env.setdefault('PS3_BTN_PAD_STYLE', 'xbox' if xbox else 'ps')
     if not (xbox or keys):
         return
     if not exe_reads_icons(exe):

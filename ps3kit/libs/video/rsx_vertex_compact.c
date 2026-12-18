@@ -453,15 +453,20 @@ void rsx_vertex_fetch_plan_set_inline(
     plan->inline_bytes = bytes;
 }
 
-void rsx_vertex_fetch_plan_prepare(
-    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
+/* fps240 cuts (2026-12-03): known != 0 (rsx_vertex_fetch_plan_prepare_span): the
+ * ordinary attributes' span is [known_first, known_last], given by the caller, instead
+ * of the scan over refs (the same min / max of (vertex_id + base_index) & 0xFFFFF,
+ * which rsx_vertex_element_index gives for frequency 0/1 on both paths below). */
+static void rsx_vertex_fetch_plan_prepare_impl(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    int known, u32 known_first, u32 known_last)
 {
     if (!plan)
         return;
     /* Every ordinary per-vertex attribute spans the same elements: one pass
      * over the references serves them all. */
-    u32 plain_first = UINT_MAX, plain_last = 0;
-    int plain_done = 0;
+    u32 plain_first = known ? known_first : UINT_MAX, plain_last = known ? known_last : 0;
+    int plain_done = known != 0;
     for (u32 slot = 0; slot < plan->layout.count; slot++) {
         const u32 attr = plan->layout.attrs[slot];
         rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
@@ -536,6 +541,20 @@ void rsx_vertex_fetch_plan_prepare(
         fetch->stable_first = first;
         fetch->stable_last = last;
     }
+}
+
+void rsx_vertex_fetch_plan_prepare(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
+{
+    rsx_vertex_fetch_plan_prepare_impl(plan, refs, count, 0, 0, 0);
+}
+
+/* fps240 cuts (2026-12-03): F240_CUT_SPAN (rsx_live_draw.c). */
+void rsx_vertex_fetch_plan_prepare_span(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    u32 span_first, u32 span_last)
+{
+    rsx_vertex_fetch_plan_prepare_impl(plan, refs, count, 1, span_first, span_last);
 }
 
 /* One enabled attribute of one reference. Returns 0 only when an enabled

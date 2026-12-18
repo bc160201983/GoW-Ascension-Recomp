@@ -1352,8 +1352,10 @@ static void precompile_before_boot(void)
 #endif
 }
 
+extern "C" int rsx_fp_prebuild_main(void);   /* FPDYN v2: LD_FP_PREBUILD_ONLY=1 prebuilds & warms shaders before boot */
 int main(int argc, char** argv)
 {
+    { const int rc = rsx_fp_prebuild_main(); if (rc >= 0) return rc; }   /* no window, no save, no guest */
 #if defined(ASCENSION_PRE_MAIN)
     { const int rc = ascension_pre_main(); if (rc >= 0) return rc; }
 #endif

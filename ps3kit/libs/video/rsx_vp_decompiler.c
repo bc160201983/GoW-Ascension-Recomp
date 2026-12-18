@@ -150,7 +150,7 @@ static void emit_store(Out* b, const char* dst_fmt, u32 idx, const char* m)
 /* ---- flow control -------------------------------------------------------- */
 #define RSX_VP_MAX_INSTR 512
 
-static u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at */
+static _Thread_local u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at (thread-local for prebuild) */
 void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
 
 /* BRA BRI CAL CLI RET BRB CLB (scalar opcodes). */
@@ -282,7 +282,7 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
 static int rsx_vp_decompile_impl(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
     u32 input_mask, const u8* raw_kind, char* out, u32 out_size);
-static const signed char* s_vp_pull_slot;   /* GP_PULL: set around one rsx_vp_decompile_impl call */
+static _Thread_local const signed char* s_vp_pull_slot;   /* GP_PULL: set around one rsx_vp_decompile_impl call */
 
 int rsx_vp_decompile(const u8* ucode, u32 max_bytes, char* out, u32 out_size)
 {
@@ -451,9 +451,11 @@ static int rsx_vp_decompile_impl(
 {
     if (!ucode || !out || out_size < 256) return -1;
 
-    /* Body is built first, preamble/epilogue wrap it. */
-    static char body[192 * 1024];
-    Out b = { body, sizeof(body), 0, 0 };
+    /* Body is built first, preamble/epilogue wrap it (heap-allocated so worker threads never race). */
+    const u32 body_cap = 192u * 1024u;
+    char* body = (char*)malloc(body_cap);
+    if (!body) return -1;
+    Out b = { body, body_cap, 0, 0 };
     body[0] = '\0';
 
     int n_cond_skipped = 0, n_flow_skipped = 0;
@@ -470,7 +472,7 @@ static int rsx_vp_decompile_impl(
      * bounded loop, with a small call stack for CAL/RET. Branch-free programs
      * are emitted exactly as before. Targets are VP slot addresses; the slot
      * the program starts at comes from rsx_vp_set_branch_base(). */
-    static u8 leader[RSX_VP_MAX_INSTR + 1];
+    u8 leader[RSX_VP_MAX_INSTR + 1];
     memset(leader, 0, sizeof leader);
     int has_flow = 0;
     {
@@ -712,7 +714,7 @@ static int rsx_vp_decompile_impl(
     }
     if (block_open) emit(&b, "        _pc = -1;\n    }\n");
 
-    if (b.overflow) return -1;
+    if (b.overflow) { free(body); return -1; }
 
     /* ---- assemble full shader ---- */
     Out o = { out, out_size, 0, 0 };
@@ -800,7 +802,7 @@ static int rsx_vp_decompile_impl(
         for (u32 attr = 0; attr < 16; attr++) {
             if (!(input_mask & (1u << attr))) continue;
             const int sl = s_vp_pull_slot[attr];
-            if (sl < 0 || sl > 15) return -1;
+            if (sl < 0 || sl > 15) { free(body); return -1; }
             const u32 db = 4u + 2u * (u32)sl, ds = db + 1u;
             char assignment[160];
             const u32 k = raw_kind ? raw_kind[attr] : 0u;
@@ -839,6 +841,7 @@ static int rsx_vp_decompile_impl(
         emit(&o, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
                  "    [loop] for (int _it = 0; _it < 16384 && _pc >= 0; _it++) {\n");
     emit(&o, body);
+    free(body);
     if (has_flow) emit(&o, "    }\n");
 
     /* Output register map (see header comment): o0 = HPOS through the RSX

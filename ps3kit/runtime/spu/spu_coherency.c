@@ -563,8 +563,12 @@ static void spu_coh_dense_add(spu_coh_entry* entry)
     s_coh_dense[entry->didx].line = 0xFFFFFFFFu;   /* no line yet */
     s_lidx_next[entry->didx] = s_lidx_prev[entry->didx] = 0;
     s_coh_dense[entry->didx].ctx = entry->ctx;
-    if ((s_coh_dense_n & (s_coh_dense_n - 1)) == 0 && s_coh_dense_n >= 16)
-        fprintf(stderr, "[spu-coh] %u contexts hold or held a reservation\n", s_coh_dense_n);
+    static unsigned s_coh_dense_hi = 0;
+    if (s_coh_dense_n > s_coh_dense_hi) {
+        s_coh_dense_hi = s_coh_dense_n;
+        if ((s_coh_dense_n & (s_coh_dense_n - 1)) == 0 && s_coh_dense_n >= 16)
+            fprintf(stderr, "[spu-coh] %u contexts hold or held a reservation\n", s_coh_dense_n);
+    }
 }
 static spu_coh_entry* spu_coh_find(const spu_context* ctx);
 static void spu_coh_dense_remove(spu_coh_entry* entry)

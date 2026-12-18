@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from .config import (CONFIG_DIR, FPS_LIMIT, GAME_EXE, GAME_ID, GAME_IDS, HERE, INGAME_FILE, KNOWN_SWITCHES, LANGUAGES, LANGUAGES_US, MAC, MP_MODES,
-                     ROOT, SWITCHES, US_ID, fps_limit, mp_map_choices, WINDOWS, asset,
+                     ROOT, SWITCHES, US_ID, fps_limit, mp_map_choices, physical_cores, WINDOWS, asset,
                      INSTALL, SHARED_CONFIG_FILE, VERSION, VOICE_CHAT_SHOWN, VOICE_KEYS, VOICE_MODES)
 from .i18n import current, tr
 
@@ -893,6 +893,35 @@ def game_environment(s, switches=None):
         env['PS3_INGAME_SETTINGS'] = str(INGAME_FILE)
     if 'LD_MENU_LANG' in switches:
         env['LD_MENU_LANG'] = current()     # that menu in the launcher's language (en, es, pt-BR)
+    # Single-thread & low-CPU performance cuts (off by default in comb_env.c): safe and faster on every PC (4-16+ cores).
+    for key in ('NCONV_DEC_EXT', 'RSX_DSP_BATCH', 'PE_LEAN', 'LD_PSO_DC', 'LD_VB_ONCE', 'LD_TEX_FASTHASH', 'LD_TEX_PACK_ASYNC', 'LD_FP_PREBUILT_AUTO'):
+        if key in switches:
+            env.setdefault(key, '1')
+    # Verified low-CPU single-thread + texture gains gated on playfast builds ('LD_PSO_DC' in switches so older play.exe is untouched).
+    if 'LD_PSO_DC' in switches:
+        for key, val in (
+            ('F240_CUT', '1'), ('N210_FAST', '1'), ('N201_DATOM', '1'),
+            ('GP_PULL', '1'), ('W_VDIRECT', '3'), ('LD_TEX_WW_EVERY', '4'),
+        ):
+            if key in switches:
+                env.setdefault(key, val)
+    # Multi-core boost (Step 3, default ON on >= 8 physical cores): parallel RSX recorder + SPU helpers.
+    mc_default = '1' if physical_cores() >= 8 else '0'
+    mc_boost = 'P1_GPDIRECT' in switches and s.get('multicore_boost', mc_default) == '1'
+    if mc_boost:
+        for key, val in (
+            ('GP_PULL', '1'), ('W_VDIRECT', '3'), ('F240_CUT', '1'), ('GW_PJE', '1'),
+            ('P1', '1'), ('P1_GPDIRECT', '1'), ('P1_IBDIRECT', '1'), ('P1_BLIT', '0'),
+            ('ACUT_TEXMEMO', '1'), ('ACUT_PK2', '1'), ('ACUT_SYNC', '1'),
+            ('SPURS_PRIO', '9=7,10=7,11=7,12=7,13=6'),
+            ('NRI_HELP', '7'), ('NRI_HELP_LEAVE', '1'), ('NRI_HELP_DIRECT', '2'),
+            ('N210_FAST', '1'), ('N201_DATOM', '1'),
+        ):
+            if key in switches:
+                env.setdefault(key, val)
+    elif 'LD_PSO_DC' in switches and 'LD_TEX_BIND_MEMO' in switches:
+        # Non-P1 texture bind memo (incompatible with P1=1, which uses ACUT_TEXMEMO=1 instead).
+        env.setdefault('LD_TEX_BIND_MEMO', '1')
     # Thread placement: the walker, PPU main thread, SPU workers and SPURS
     # kernel each on their own core (EXPERIMENTS rows 26-27: +12% in heavy fights).
     if 'PS3_HOST_PIN' in switches:
@@ -901,8 +930,11 @@ def game_environment(s, switches=None):
     if 'LD_PSO_PRECOMPILE' in switches:
         env.setdefault('LD_PSO_PRECOMPILE', '1' if s.get('precompile', '1') == '1' else '0')
     # Occlusion culling: objects the game finds hidden behind walls are not drawn (2 = exact answers).
-    if 'OCCL' in switches:
-        env.setdefault('OCCL', '2' if s.get('occlusion', '1') == '1' else '0')
+    if 'OCCL' in switches and not mc_boost:
+        occl_val = '2' if s.get('occlusion', '1') == '1' else '0'
+        env.setdefault('OCCL', occl_val)
+        if occl_val == '2' and 'OCCL_WD_COLLECT' in switches:
+            env.setdefault('OCCL_WD_COLLECT', '1')
     # Fewer shader stutters (host uber5, opt-in): a draw whose shader is still being built is drawn with the
     # ubershader meanwhile, within a GPU budget, with its fast form. The game refuses it on GPUs other than NVIDIA
     # (LD_UBER_ANYGPU, testers only, is never set here. LD_UBER_VS, the vertex ubershader, is: proven 2026-11-14, host/w2i.)
@@ -1783,6 +1815,8 @@ def prepare_game(s, status=lambda m: None):
     apply_save_settings(s)
     status(tr('Preparing the mods…'))
     env = game_environment(s)
+    from . import texpack     # the HD texture pack: in this environment only, never into extra_env
+    texpack.environment(s, env, play_exe(s), status)
     from . import button_icons   # Xbox button icons (2026-12-10): in front of the HD pack's folder, if any
     button_icons.environment(s, env, play_exe(s), status)
     return env, mounted

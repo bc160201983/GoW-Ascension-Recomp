@@ -9,9 +9,10 @@ in updates\\backup-<old version>\\. Saves (gamedata\\), the prepared disc
 (work\\), the settings (%APPDATA%) and the bundled Python (runtime\\) are never
 written.
 
-The repository is private, so GitHub serves its releases only to an account
-with access: the token is GH_TOKEN / GITHUB_TOKEN, the launcher's update_token
-setting, or the GitHub CLI's (`gh auth token`).
+The releases come from the public repository, so no token is needed. A token
+is still used when there is one (GH_TOKEN / GITHUB_TOKEN, the launcher's
+update_token setting, or the GitHub CLI's `gh auth token`): it raises GitHub's
+rate limit.
 """
 
 import hashlib
@@ -28,7 +29,8 @@ from .config import ROOT, VERSION
 
 # The repository's current name: the old one (GoW-Ascension-PC-Port) only redirects, and the redirect
 # loses the token, so a private repository answered "not found" (found 2026-11-11).
-REPO = 'bc160201983/GoW-Ascension-Recomp'   # the public repository (2026-11-14)
+REPO = 'bc160201983/GoW-Ascension-Recomp'   # the public repository (2026-11-14); 0.2.2 still had the
+                                            # private one, so players' update checks failed (Johan1507k, 2026-12-16)
 API = f'https://api.github.com/repos/{REPO}'
 RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
 INSTALL = ROOT.parent.parent       # the release folder: the launcher exe, runtime\, ascension-recomp\
@@ -82,9 +84,8 @@ def _open(url, tok, accept='application/vnd.github+json', timeout=20):
 
 def _http_error(e, tok):
     if e.code == 404:
-        return UpdateError('The release was not found. The repository is private: GitHub shows it only to an '
-                           'account with access (Advanced → Updates → GitHub token).' if not tok else
-                           'The release was not found with this GitHub token (no access to the repository?).')
+        return UpdateError('No release was found on GitHub. Try again later, or download the latest release '
+                           f'from {RELEASES_PAGE}')
     if e.code == 401:
         return UpdateError('GitHub refused the token (expired or mistyped?).')
     if e.code in (403, 429):

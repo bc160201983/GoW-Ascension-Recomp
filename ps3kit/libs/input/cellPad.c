@@ -100,6 +100,9 @@ static u32           s_port_setting[CELL_PAD_MAX_PORT_NUM];
 static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
 /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
 static int s_data_fresh[PAD_MAX_HOST_PORTS];
+/* 0: PlayStation controller, 1: Xbox controller, -1: none yet (auto button icons: LD_TEX_PACK_ALT2 / btntext). */
+volatile long g_pad_last_type = -1;
+static int s_pad_type[PAD_MAX_HOST_PORTS];   /* per host port: 0 = PlayStation, 1 = Xbox */
 
 #if PAD_BACKEND_SDL2
 static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
@@ -398,22 +401,27 @@ static void pad_merge_port0(const PadHostState* kb, int kb_on)
     }
     m.connected = 1;   /* the keyboard is always there, as before */
     {   /* g_pad_last_kb (2026-12-10, button icons: LD_TEX_PACK_ALT): 1 = the keyboard was used last, 0 = a controller.
+         * g_pad_last_type (2026-12-17, LD_TEX_PACK_ALT2): 0 = PlayStation controller, 1 = Xbox controller.
          * Before any input: the keyboard when no controller is connected. Small stick drift does not count. */
         extern volatile long g_pad_last_kb;
         const int kb_act = kb_on && (kb->buttons || kb->analog_lx != 128 || kb->analog_ly != 128 ||
                                      kb->analog_rx != 128 || kb->analog_ry != 128);
-        int pad_act = 0, pads = 0;
+        int pad_act = 0, pads = 0, act_type = -1, only_type = -1, same_type = 1;
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
             const PadHostState* s = &s_host_state[i];
             if (!s->connected) continue;
+            if (pads == 0) only_type = s_pad_type[i];
+            else if (s_pad_type[i] != only_type) same_type = 0;
             pads++;
             if (s->buttons || abs((int)s->analog_lx - 128) > 64 || abs((int)s->analog_ly - 128) > 64 ||
                 abs((int)s->analog_rx - 128) > 64 || abs((int)s->analog_ry - 128) > 64 ||
-                s->trigger_l2 > 96 || s->trigger_r2 > 96) pad_act = 1;
+                s->trigger_l2 > 96 || s->trigger_r2 > 96) { pad_act = 1; act_type = s_pad_type[i]; }
         }
         if (kb_act && !pad_act) g_pad_last_kb = 1;
-        else if (pad_act && !kb_act) g_pad_last_kb = 0;
-        else if (g_pad_last_kb < 0) g_pad_last_kb = pads ? 0 : 1;
+        else if (pad_act && !kb_act) { g_pad_last_kb = 0; g_pad_last_type = act_type; }
+        else if (pad_act && kb_act) g_pad_last_type = act_type;
+        else if (g_pad_last_kb < 0) { g_pad_last_kb = pads ? 0 : 1; if (pads) g_pad_last_type = only_type; }
+        else if (pads > 0 && same_type && g_pad_last_type != only_type) g_pad_last_type = only_type;
     }
     s_host_state[0] = m;
     for (int i = 1; i < PAD_MAX_HOST_PORTS; i++) s_host_state[i].connected = 0;
@@ -434,6 +442,7 @@ static void pad_poll_xinput(void)
         }
 
         s_host_state[i].connected = 1;
+        s_pad_type[i] = 1;   /* XInput = Xbox */
         XINPUT_GAMEPAD* gp = &state.Gamepad;
 
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
@@ -619,6 +628,57 @@ static void pad_sdl_stick_pair(int x, int y, u8* out_x, u8* out_y)
 }
 #endif
 
+static int pad_stristr(const char* hay, const char* needle)
+{
+    if (!hay || !needle || !*needle) return 0;
+    const size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t k = 0;
+        while (k < nl && hay[k]) {
+            char a = hay[k], b = needle[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            k++;
+        }
+        if (k == nl) return 1;
+    }
+    return 0;
+}
+
+static int pad_strieq(const char* a, const char* b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* Classify an SDL2 GameController for automatic button icons: 0 = PlayStation, 1 = Xbox. */
+static int pad_sdl_classify(SDL_GameController* gc)
+{
+    if (!gc) return 0;
+    const SDL_GameControllerType t = SDL_GameControllerGetType(gc);
+    if (t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5) return 0;
+    if (t == SDL_CONTROLLER_TYPE_XBOX360 || t == SDL_CONTROLLER_TYPE_XBOXONE) return 1;
+    const Uint16 vid = SDL_GameControllerGetVendor(gc);
+    if (vid == 0x054Cu) return 0;   /* Sony */
+    if (vid == 0x045Eu) return 1;   /* Microsoft */
+    const char* name = SDL_GameControllerName(gc);
+    if (name) {
+        if (pad_stristr(name, "xbox") || pad_stristr(name, "xinput")) return 1;
+        if (pad_stristr(name, "playstation") || pad_stristr(name, "dualshock") || pad_stristr(name, "dualsense") ||
+            pad_stristr(name, "sixaxis") || pad_stristr(name, "sony") || pad_stristr(name, "ps3") ||
+            pad_stristr(name, "ps4") || pad_stristr(name, "ps5") || pad_strieq(name, "Wireless Controller"))
+            return 0;
+    }
+    return 0;
+}
+
 static void pad_poll_sdl2(void)
 {
     SDL_GameControllerUpdate();
@@ -628,8 +688,12 @@ static void pad_poll_sdl2(void)
             /* Try to open newly connected controllers */
             if (SDL_IsGameController(i)) {
                 s_sdl_controllers[i] = SDL_GameControllerOpen(i);
-                if (s_sdl_controllers[i])
-                    printf("[cellPad] controller %d connected: %s\n", i, SDL_GameControllerName(s_sdl_controllers[i]));
+                if (s_sdl_controllers[i]) {
+                    s_pad_type[i] = pad_sdl_classify(s_sdl_controllers[i]);
+                    g_pad_last_type = s_pad_type[i];
+                    printf("[cellPad] controller %d connected: %s [%s]\n", i,
+                           SDL_GameControllerName(s_sdl_controllers[i]), s_pad_type[i] ? "Xbox" : "PlayStation");
+                }
             }
         }
 
@@ -775,10 +839,14 @@ static void pad_init_backend(void)
     for (int i = 0; i < num && i < PAD_MAX_HOST_PORTS; i++) {
         if (SDL_IsGameController(i)) {
             s_sdl_controllers[i] = SDL_GameControllerOpen(i);
-            if (s_sdl_controllers[i])
-                printf("[cellPad] SDL controller %d: %s (%s)\n", i,
+            if (s_sdl_controllers[i]) {
+                s_pad_type[i] = pad_sdl_classify(s_sdl_controllers[i]);
+                if (g_pad_last_type < 0) g_pad_last_type = s_pad_type[i];
+                printf("[cellPad] SDL controller %d: %s (%s) [%s]\n", i,
                        SDL_GameControllerName(s_sdl_controllers[i]),
-                       SDL_GameControllerPath(s_sdl_controllers[i]) ? SDL_GameControllerPath(s_sdl_controllers[i]) : "?");
+                       SDL_GameControllerPath(s_sdl_controllers[i]) ? SDL_GameControllerPath(s_sdl_controllers[i]) : "?",
+                       s_pad_type[i] ? "Xbox" : "PlayStation");
+            }
         }
     }
     printf("[cellPad] SDL2 backend: %d joystick(s) found\n", num);
@@ -1163,6 +1231,7 @@ static void pad_poll_backend(void)
       const int kb_on = pad_read_keyboard(&kb);
       if (merge) pad_merge_port0(&kb, kb_on);
       else if (!s_host_state[0].connected) s_host_state[0] = kb;   /* connected=1 even unfocused, as before */
+      else g_pad_last_type = s_pad_type[0];
       if (!merge && !kb_on && !s_host_state[0].connected) s_host_state[0].connected = 1; }
 #endif
 #ifdef _WIN32

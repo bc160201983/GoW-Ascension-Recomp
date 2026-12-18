@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-VERSION = '0.2.2'   # the port release (BilalReloaded); was the launcher's own 0.2
+VERSION = '0.5.0'   # the port release (BilalReloaded); was the launcher's own 0.2
 APP_NAME = 'God of War: Ascension'
 GAME_ID = 'BCES01741'      # the European disc the port is built from
 US_ID = 'BCUS98232'        # the US disc: the same program 16 bytes on (app/us_eboot.py converts its EBOOT)
@@ -88,6 +88,7 @@ WINDOW_SIZES = [(s, s.replace('x', ' × ')) for s in
                 ('1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160')]
 CPU_LIMITS = [('0', 'All cores'), ('8', '8 cores (test)'), ('6', '6 cores (test)'), ('4', '4 cores (test)')]
 ENTER_BUTTONS = [('cross', '✕ confirms (West)'), ('circle', '○ confirms (Japan)')]
+ICON_STYLES = [('auto', 'Automatic'), ('0', 'PlayStation'), ('1', 'Xbox')]
 ON_OFF = [('1', 'On'), ('0', 'Off')]
 # AMD FSR 3.1 (2026-11-11, host ar-fsr): one mode at a time (both together broke Kratos in 1 of 9 test shots).
 FSR_MODES = [('0', 'Off'), ('aa', 'Anti-aliasing (instead of SMAA)'), ('fg', 'Frame generation (RX 5000 / RTX 20 or newer)')]
@@ -114,7 +115,13 @@ SWITCHES = ('LD_PERF_OVERLAY', 'PS3_FPS_LIMIT', 'PS3_FULLSCREEN', 'PS3_WINDOW_SI
             'PS3_DISPLAY_MATCH', 'PS3_PATCHES', 'PS3_PATCH_LIST', 'LD_PSO_PRECOMPILE',
             'PS3_QUIT_HOLD_MS', 'OCCL', 'FSR3_NATIVE_AA', 'FSR3_FG', 'PS3_MP_MODE', 'LD_UBER', 'LD_AO', 'LD_FULLRES_FX', 'GP_PULL',
             'PS3_INGAME_SETTINGS', 'LD_MENU_LANG', 'PS3_NO_SHADOWS', 'PS3_PAD_RAWINPUT', 'PS3_PAD_RUMBLE',
-            'PS3_CHAT', 'PS3_VOICE_MODE', 'PS3_VOICE_VOLUME', 'PS3_VOICE_KEY')
+            'PS3_CHAT', 'PS3_VOICE_MODE', 'PS3_VOICE_VOLUME', 'PS3_VOICE_KEY',
+            'NCONV_DEC_EXT', 'RSX_DSP_BATCH', 'PE_LEAN', 'LD_PSO_DC',
+            'P1', 'P1_GPDIRECT', 'P1_IBDIRECT', 'P1_BLIT', 'ACUT_PK2', 'ACUT_SYNC', 'ACUT_TEXMEMO',
+            'GW_PJE', 'F240_CUT', 'SPURS_PRIO', 'NRI_HELP', 'NRI_HELP_LEAVE', 'NRI_HELP_DIRECT',
+            'N210_FAST', 'N201_DATOM', 'W_VDIRECT',
+            'OCCL_WD_COLLECT', 'LD_VB_ONCE', 'LD_TEX_FASTHASH', 'LD_TEX_WW_EVERY', 'LD_TEX_BIND_MEMO',
+            'LD_TEX_PACK_ASYNC', 'LD_FP_PREBUILD_ONLY', 'LD_FP_PREBUILT_AUTO', 'LD_FP_WARM_CHECK')
 # What the source of this build reads, for when the executable cannot be looked at.
 KNOWN_SWITCHES = frozenset(SWITCHES[:12])
 # The game's clock steps 1/30 s a frame: a higher limit is faster gameplay, so
@@ -151,11 +158,12 @@ SHORT_LABELS = {
     'scale_filter': [('linear', 'Smooth'), ('nearest', 'Sharp'), ('fsr', 'FSR 1')],
 }
 # Home's "New in" line: three short items of this release.
-NEWS = ('Xbox and keyboard button icons',
-        'Fight prompts and rage meter labels',
-        'Mouse cursor hidden in game',
-        'Numpad keys fixed',
-        'Older CPUs without AVX2 (slower)')
+NEWS = ('Faster on most CPUs (Multi-core boost)',
+        'Shader prebuild: fewer stutters',
+        'Automatic PlayStation / Xbox / keyboard icons',
+        'Old CPUs without AVX2: 2-4x faster',
+        'HD texture packs',
+        'Updates without a GitHub token')
 
 # Video. The renderer: RPCS3's RSX (ps3recomp gpu/, a build with
 # -DASCENSION_RPCS3_RSX=ON) or live draw. On macOS, Vulkan is MoltenVK and
@@ -311,6 +319,38 @@ def fps_limit(s=None, names=None):
     return cap if cap in dict(FPS_CAPS) else '60'
 
 
+def physical_cores():
+    """Physical CPU core count (Windows GetLogicalProcessorInformationEx RelationProcessorCore=0; fallback cpu_count)."""
+    if WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.GetLogicalProcessorInformationEx.argtypes = [
+                wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)
+            ]
+            k32.GetLogicalProcessorInformationEx.restype = wintypes.BOOL
+            need = wintypes.DWORD(0)
+            k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(need))
+            if need.value:
+                buf = (ctypes.c_ubyte * need.value)()
+                if k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(need)):
+                    off, n = 0, 0
+                    while off + 8 <= need.value:
+                        rel = int.from_bytes(buf[off:off + 4], 'little')
+                        sz = int.from_bytes(buf[off + 4:off + 8], 'little')
+                        if sz < 8:
+                            break
+                        if rel == 0:
+                            n += 1
+                        off += sz
+                    if n > 0:
+                        return n
+        except Exception:
+            pass
+    return os.cpu_count() or 1
+
+
 DEFAULTS = {
     'display_mode': 'window', 'window_size': '1280x720', 'perf_overlay': '1', 'fps_cap': '60',
     'renderer': RENDERERS[0][0], 'render_scale': '200', 'smaa': '1', 'fsr': '0', 'sharpen': '80', 'vibrance': '50', 'aspect': 'keep',
@@ -330,6 +370,7 @@ DEFAULTS = {
     'game_exe': str(GAME_EXE), 'eboot': str(EBOOT),
     'disc_dir': '' if WINDOWS else str(WORK / 'disc'), 'disc_iso': '', 'game_source': '', 'port_hdd': '0',
     'host_pin': '1',   # PS3_HOST_PIN: thread placement (10+ cores and uniform 6c/12t; the game turns it off elsewhere, Intel P+E CPUs included)
+    'multicore_boost': '1' if physical_cores() >= 8 else '0',   # Multi-core boost (P1 recorder + SPU helpers; default ON for >= 8 physical cores)
     'precompile': '1',  # LD_PSO_PRECOMPILE: build the recorded shaders before the game starts
     'mp_mode': 'trial1', 'mp_map': 'cycle',   # PS3_MP_MODE / PS3_MP_MAP: what Offline Multiplayer's Quick Play starts
     'occlusion': '1',   # OCCL: occlusion culling (the game's hidden-object tests answered; on by default, user 2026-11-05)
@@ -341,7 +382,7 @@ DEFAULTS = {
     # HD texture pack (2026-11-24, app/texpack.py): LD_TEX_PACK + LD_TEX_PACK_MB + LD_TEX_PACK_PRELOAD, only for a
     # build that reads packs. texpack_dir: the pack's folder (where it is, or gamedata\texpacks\<name>); '' = none.
     'texpack_dir': '', 'texpack_on': '0',
-    'xbox_icons': '0',   # '1': the game's button icons drawn as Xbox buttons (launcher/button-icons/xbox, app/button_icons.py; 2026-12-10)
+    'xbox_icons': 'auto',   # 'auto' (live PS/Xbox detection), '0' (PlayStation), '1' (Xbox); launcher/button-icons, app/button_icons.py
     'keyboard_icons': '1',   # '1': after keyboard use the game shows the bound keys instead of pad buttons (app/button_icons.py; 2026-12-10)
     'cpu_limit': '0',  # PS3_CPU_LIMIT: testing only, run on fewer cores (0 = all)
     'game_window': 'own', 'hide_while_playing': '0',
@@ -350,7 +391,7 @@ DEFAULTS = {
     'sound_mix_104': '0',   # the 1.04 sound mix (app/upd104.py), from the player's own update package
     'update_pkg': '',       # that package: the official 1.04 update .pkg (US or EU)
     'check_updates': '1',   # ask GitHub for a newer release at start (app/updater.py)
-    'update_token': '',     # a GitHub token: the repository is private
+    'update_token': '',     # optional GitHub token (updater uses the public repo; token only raises GitHub's rate limit)
     # Community online multiplayer (Online page; app/game.py online_environment)
     'online': '0', 'online_server': '', 'online_name': '', 'online_port': '3658', 'online_party': '',
     'online_exe': '',       # the online build while it is separate from game_exe; '' = game_exe
@@ -415,6 +456,8 @@ def load_settings():
     s['keymap'] = {c: [k for k in keymap.get(c, [])][:2] for _, items in CONTROL_GROUPS for c, _ in items}
     padmap = s['padmap'] if isinstance(s['padmap'], dict) else {}
     s['padmap'] = {c: padmap.get(c, PAD_DEFAULTS[c]) for c in PAD_CONTROLS}
+    if str(s.get('xbox_icons', 'auto')) not in dict(ICON_STYLES):
+        s['xbox_icons'] = 'auto'
     if s['renderer'] not in dict(RENDERERS):
         s['renderer'] = RENDERERS[0][0]
     if data.get('settings_version', 1) < 2:

@@ -501,7 +501,7 @@ static const char* input_expr(u32 input_src)
  * is read multiplied by 1/w (RPCS3 FragmentProgramDecompiler, "perspective
  * correct flag", PR #10764, the mode credited with missing effects in God of
  * War III / Ascension). gl_FragCoord.w there is 1/w; SV_Position.w is w. */
-static int s_fp_perspective_corr;
+static _Thread_local int s_fp_perspective_corr;   /* FPDYN: per thread (prebuild runs on worker threads) */
 
 /* LD_FP_PREC (default on): the NV40 precision modifiers. Each destination
  * (OPDEST bits 22-23) and each source (SRC1 word bits 19-21, 22-24, 25-27 for
@@ -926,28 +926,51 @@ static void fp_gamma_helper(Out* out)
         "                  (mask & 8u) ? decoded.a : v.a);\n}\n");
 }
 
-static u32 s_fp_volume_mask;
+static _Thread_local u32 s_fp_volume_mask;
 void rsx_fp_set_volume_mask(u32 mask) { s_fp_volume_mask = mask; }
-static u32 s_fp_expand_mask;
+static _Thread_local u32 s_fp_expand_mask;
 void rsx_fp_set_expand_mask(u32 mask) { s_fp_expand_mask = mask; }
 /* LD_FP_EXP_FLOAT: units whose format takes no expansion (the float formats
  * and HILO_S8: RPCS3 get_format_features), set per draw by the live draw only
  * for units the program expands, so every other program is unchanged. */
-static u32 s_fp_noexpand_mask;
+static _Thread_local u32 s_fp_noexpand_mask;
 void rsx_fp_set_noexpand_mask(u32 mask) { s_fp_noexpand_mask = mask; }
 
-/* A sample expanded from [0,1] to [-1,1], as the RSX returns it: either the
- * unit asks for it (biased remap, s_fp_expand_mask) or the instruction does.
- * Bit 21 of a texture instruction's OPDEST word is EXP_TEX (RPCS3's
- * dst.exp_tex): the fetch itself is scaled by 2 and biased by -1. God of War:
- * Ascension's motion blur reads its velocity buffer (stored as v*0.5+0.5)
- * that way; without it "at rest" read as 0.5, full speed, and the blur weight
- * was 1 on every pixel. LD_EXP_TEX=0 ignores the instruction bit. */
-static void fp_expand_sample(char* rhs, size_t cap, u32 unit, u32 exp_tex)
+/* FPDYN v2 (2026-12-17): lean state-free form, see rsx_fp_decompile_dyn. */
+static _Thread_local int s_fp_dyn;
+static _Thread_local u32 s_fp_dyn_shadow;    /* FPDYN: units with depth-compare path (key part) */
+static _Thread_local int s_fp_dyn_alpha;     /* FPDYN v2: 1 emits alpha-test discard, 0 preserves Early-Z */
+static _Thread_local u32 s_fp_dyn_2d_mask;   /* FPDYN v2: units that emitted a statically-2D direct tap */
+static _Thread_local int s_fp_dyn_need_3d;   /* FPDYN v2: 1 if any tap needs 3-way 2D/Cube/3D dispatch */
+static void fp_dyn_emit_prelude(Out* p, u32 sampled_units);
+static int fp_exp_tex_on(void)
 {
     static int s_exp_on = -1;
     if (s_exp_on < 0) { const char* e = getenv("LD_EXP_TEX"); s_exp_on = !(e && e[0] == '0'); }
-    if (!s_exp_on) exp_tex = 0;
+    return s_exp_on;
+}
+/* FPDYN v2: emit direct 2D helper (_fpd_tex2d etc.) when coordinate is statically 2D
+ * (input attribute or 2-component swizzle: 0.00% false positives across 9,653 Cube/3D taps),
+ * else emit 3-way 2D/Cube/3D helper. */
+static void fp_dyn_tex(char* rhs, size_t cap, u32 opcode, u32 unit, u32 w0, const Src* s0, const char* a, const char* b)
+{
+    const int ex = ((w0 >> 21) & 1u) && fp_exp_tex_on();
+    char t[600];
+    const int is_sh = ((s_fp_dyn_shadow >> unit) & 1u) != 0;
+    const int is_2d = !is_sh && ((s0->type == FP_REG_TYPE_INPUT) || (s0->swz[2] == s0->swz[0] || s0->swz[2] == s0->swz[1]));
+    if (is_2d) s_fp_dyn_2d_mask |= (1u << unit);
+    else if (!is_sh || opcode == OP_TXB || opcode == OP_TXL) s_fp_dyn_need_3d = 1;
+    const char* suf = is_sh ? "s" : is_2d ? "2d" : "";
+    if (opcode == OP_TEX)      snprintf(t, sizeof t, "_fpd_tex%s(%uu, %s, %s)", suf, unit, a, ex ? "true" : "false");
+    else if (opcode == OP_TXP) snprintf(t, sizeof t, "_fpd_txp%s(%uu, %s, %s)", suf, unit, a, ex ? "true" : "false");
+    else snprintf(t, sizeof t, "_fpd_%s%s(%uu, %s, (%s).x, %s)", opcode == OP_TXB ? "txb" : "txl", is_2d ? "2d" : "", unit, a, b, ex ? "true" : "false");
+    if (!(w0 & (1u << 21))) snprintf(rhs, cap, "_fpd_g(%uu, %s)", unit, t);   /* gamma: as the specialised text, not with EXP_TEX */
+    else snprintf(rhs, cap, "%s", t);
+}
+
+static void fp_expand_sample(char* rhs, size_t cap, u32 unit, u32 exp_tex)
+{
+    if (!fp_exp_tex_on()) exp_tex = 0;
     if ((s_fp_noexpand_mask >> unit) & 1u) return;
     if ((!exp_tex && !((s_fp_expand_mask >> unit) & 1u)) || !rhs[0]) return;
     char tmp[700];
@@ -1209,7 +1232,7 @@ static int rsx_fp_decompile_internal(
             continue;
         }
 
-        if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
+        if (!s_fp_dyn && gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
             (opcode == OP_TXD || opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
             static u32 reported;
             if (reported++ < 32)
@@ -1309,6 +1332,7 @@ static int rsx_fp_decompile_internal(
         case OP_SNE: snprintf(rhs, sizeof(rhs), "(float4)((%s) != (%s))", a, b); break;
         case OP_SEQ: snprintf(rhs, sizeof(rhs), "(float4)((%s) == (%s))", a, b); break;
         case OP_TEX:
+            if (s_fp_dyn) { fp_dyn_tex(rhs, sizeof rhs, opcode, tex_unit, w0, &s0, a, b); break; }
             if (shadow && shadow[tex_unit].enabled) {
                 snprintf(rhs, sizeof(rhs), "_rsx_shadow%u((%s).xyz)", tex_unit, a);
                 break;
@@ -1326,6 +1350,7 @@ static int rsx_fp_decompile_internal(
             fp_expand_sample(rhs, sizeof(rhs), tex_unit, (w0 >> 21) & 1u);
             break;
         case OP_TXP:
+            if (s_fp_dyn) { fp_dyn_tex(rhs, sizeof rhs, opcode, tex_unit, w0, &s0, a, b); break; }
             if (shadow && shadow[tex_unit].enabled) {
                 snprintf(rhs, sizeof(rhs), "_rsx_shadow%u((%s).xyz / (%s).w)", tex_unit, a, a);
                 break;
@@ -1349,6 +1374,7 @@ static int rsx_fp_decompile_internal(
             fp_expand_sample(rhs, sizeof(rhs), tex_unit, (w0 >> 21) & 1u);
             break;
         case OP_TXB: case OP_TXL: {
+            if (s_fp_dyn) { fp_dyn_tex(rhs, sizeof rhs, opcode, tex_unit, w0, &s0, a, b); break; }
             /* Biased / explicit-LOD sample; bias or LOD is src1.x (RPCS3
              * TEXTURE_SAMPLE2D_BIAS / _LOD). GH3's fret buttons and fret lines
              * are TXB: unhandled, they sampled nothing and output alpha 0. */
@@ -1394,7 +1420,7 @@ static int rsx_fp_decompile_internal(
             break;
         }
 
-        if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
+        if (!s_fp_dyn && gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
             (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL)) {
             char sample[sizeof rhs]; memcpy(sample, rhs, sizeof sample);
             const int length = snprintf(rhs, sizeof rhs, "_rsx_gamma_input(%s, %uu)",
@@ -1615,7 +1641,14 @@ static int rsx_fp_decompile_internal(
      * array declaration so 2D-only programs are byte-identical. When any unit
      * is a cubemap, declare each unit individually at its t-register so the
      * cube units can be TextureCube while the rest stay Texture2D. */
-    if (per_unit == 0) {
+    if (s_fp_dyn) {
+        if (sampled_units) {
+            out_puts(&p, "Texture2D    rsx_t2[16] : register(t0);\n");
+            if (s_fp_dyn_need_3d)
+                out_puts(&p, "TextureCube  rsx_tc[16] : register(t0, space1);\n"
+                             "Texture3D    rsx_t3[16] : register(t0, space2);\n");
+        }
+    } else if (per_unit == 0) {
         out_puts(&p, "Texture2D    rsx_tex[16] : register(t0);\n");
     } else {
         char decl[64];
@@ -1630,16 +1663,18 @@ static int rsx_fp_decompile_internal(
         "SamplerState rsx_samp[16] : register(s0);\n"
     );
     if (buffered) {
-        char constants_decl[192];
+        char constants_decl[256];
         snprintf(
             constants_decl, sizeof(constants_decl),
             "cbuffer PSConstants : register(b1) {\n"
             "    float4 fp_constants[%u];\n"
-            "    float4 fp_alpha;\n"
+            "    float4 fp_alpha;\n%s"
             "};\n",
-            buffered_constant_count ? buffered_constant_count : 1u);
+            buffered_constant_count ? buffered_constant_count : 1u,
+            s_fp_dyn ? "    float4 fp_shadow_scale[16];\n" : "");
         out_puts(&p, constants_decl);
     }
+    if (s_fp_dyn) fp_dyn_emit_prelude(&p, sampled_units);
     if (shadow) for (u32 u = 0; u < 16; u++)
         if ((sampled_units & (1u << u)) && shadow[u].enabled)
             fp_shadow_helper(&p, u, tex_cube_mask, &shadow[u]);
@@ -2595,3 +2630,5 @@ u32 rsx_fp_alias_hazards(const u8* ucode, u32 max_bytes)
     }
     return n;
 }
+
+#include "rsx_fp_dyn.inc"

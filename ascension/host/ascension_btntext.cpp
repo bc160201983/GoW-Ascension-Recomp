@@ -41,6 +41,7 @@
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #ifdef _WIN32
 extern "C" volatile long g_pad_last_kb;   /* ps3kit/libs/input/cellPad.c: 1 keyboard last, 0 controller, -1 none yet */
+extern "C" volatile long g_pad_last_type; /* ps3kit/libs/input/cellPad.c: 0 PlayStation, 1 Xbox, -1 none yet */
 #endif
 
 namespace {
@@ -49,9 +50,10 @@ enum { BT_TXT_OFF = 0x104, BT_MSG_OFF = 0x100, BT_ENTRIES = 256, BT_LOG_CAP = 20
 
 struct BtCfg {
     int on = 0, log = 0;
-    int force = 0;              /* 0 = g_pad_last_kb, 1 = pad, 2 = kb, 3 = flip */
+    int force = 0;              /* 0 = auto, 1 = ps, 2 = kb, 3 = flip, 4 = xbox */
+    int pad_style = 0;          /* 0 = auto (g_pad_last_type), 1 = ps, 2 = xbox */
     unsigned flip_ms = 0;
-    char txt[2][2][8] = {};     /* [0 = L3, 1 = R3][0 = controller, 1 = keyboard] */
+    char txt[2][3][8] = {};     /* [0 = L3, 1 = R3][0 = PlayStation, 1 = keyboard, 2 = Xbox] */
 };
 
 const char* const k_orig[2] = { "L3", "R3" };
@@ -118,17 +120,18 @@ const char* bt_key_name(const char* s, size_t n, char* buf)
     return nullptr;
 }
 
-/* PS3_PADMAP source name (cellPad.c pad_padmap_load srcs) -> the Xbox button's label; NULL = none / unknown. */
-const char* bt_pad_name(const char* s)
+/* PS3_PADMAP source name (cellPad.c pad_padmap_load srcs) -> Xbox or PlayStation label; NULL = none / unknown. */
+const char* bt_pad_name(const char* s, int xbox)
 {
-    static const struct { const char* name; const char* show; } srcs[] = {
-        { "a", "A" }, { "b", "B" }, { "x", "X" }, { "y", "Y" }, { "lb", "LB" }, { "rb", "RB" },
-        { "lt", "LT" }, { "rt", "RT" }, { "ls", "LS" }, { "rs", "RS" }, { "back", "VIEW" },
-        { "start", "MENU" }, { "guide", "GUIDE" }, { "up", "UP" }, { "down", "DOWN" },
-        { "left", "LEFT" }, { "right", "RIGHT" },
+    static const struct { const char* name; const char* xb; const char* ps; } srcs[] = {
+        { "a", "A", "[X]" }, { "b", "B", "[O]" }, { "x", "X", "[S]" }, { "y", "Y", "[T]" },
+        { "lb", "LB", "L1" }, { "rb", "RB", "R1" }, { "lt", "LT", "L2" }, { "rt", "RT", "R2" },
+        { "ls", "LS", "L3" }, { "rs", "RS", "R3" }, { "back", "VIEW", "SELECT" },
+        { "start", "MENU", "START" }, { "guide", "GUIDE", "PS" }, { "up", "UP", "UP" },
+        { "down", "DOWN", "DOWN" }, { "left", "LEFT", "LEFT" }, { "right", "RIGHT", "RIGHT" },
     };
     for (const auto& e : srcs)
-        if (strcmp(e.name, s) == 0) return e.show;
+        if (strcmp(e.name, s) == 0) return xbox ? e.xb : e.ps;
     return nullptr;
 }
 
@@ -144,8 +147,12 @@ BtCfg bt_make_cfg()
     c.on = !(e && e[0] == '0');
     e = getenv("PS3_BTN_LOG");
     c.log = e && *e && strcmp(e, "0") != 0;
+    e = getenv("PS3_BTN_PAD_STYLE");
+    if (e && strcmp(e, "ps") == 0) c.pad_style = 1;
+    else if (e && strcmp(e, "xbox") == 0) c.pad_style = 2;
     e = getenv("PS3_BTN_FORCE");
-    if (e && strcmp(e, "pad") == 0) c.force = 1;
+    if (e && strcmp(e, "ps") == 0) c.force = 1;
+    else if (e && (strcmp(e, "xbox") == 0 || strcmp(e, "pad") == 0)) c.force = 4;
     else if (e && strcmp(e, "kb") == 0) c.force = 2;
     else if (e && strncmp(e, "flip:", 5) == 0) {
         const double s = atof(e + 5);
@@ -155,15 +162,20 @@ BtCfg bt_make_cfg()
     const char* pm = getenv("PS3_PADMAP");
     const char* km = getenv("PS3_KEYMAP");
     for (int w = 0; w < 2; w++) {
-        /* controller: standard l3 = ls, r3 = rs; a PS3_PADMAP entry with a known source replaces it */
-        const char* pad = w ? "RS" : "LS";
+        /* PlayStation (0) and Xbox (2): standard l3 = L3/LS, r3 = R3/RS; PS3_PADMAP overrides */
+        const char* ps_pad = w ? "R3" : "L3";
+        const char* xb_pad = w ? "RS" : "LS";
         char v[64];
         if (pm && bt_find(pm, k_ctl[w], v, sizeof v)) {
-            if (strcmp(v, "none") == 0) pad = nullptr;
-            else if (const char* p = bt_pad_name(v)) pad = p;
+            if (strcmp(v, "none") == 0) { ps_pad = nullptr; xb_pad = nullptr; }
+            else {
+                if (const char* p = bt_pad_name(v, 0)) ps_pad = p;
+                if (const char* p = bt_pad_name(v, 1)) xb_pad = p;
+            }
         }
-        bt_set(c.txt[w][0], pad, w);
-        /* keyboard: the first key cellPad knows in the l3 / r3 entry; none (or no PS3_KEYMAP: the fixed map has no L3/R3) -> tag */
+        bt_set(c.txt[w][0], ps_pad, w);
+        bt_set(c.txt[w][2], xb_pad, w);
+        /* keyboard (1): first key cellPad knows in l3 / r3; none -> tag */
         const char* key = nullptr; char kb[8];
         char keys[256];
         if (km && *km && bt_find(km, k_ctl[w], keys, sizeof keys)) {
@@ -176,9 +188,10 @@ BtCfg bt_make_cfg()
         bt_set(c.txt[w][1], key, w);
     }
     if (c.log)
-        printf("[btn] %s: L3 -> pad \"%s\" / kb \"%s\", R3 -> pad \"%s\" / kb \"%s\", device %s\n",
-               c.on ? "on" : "off (PS3_BTN_TEXT=0)", c.txt[0][0], c.txt[0][1], c.txt[1][0], c.txt[1][1],
-               c.force == 1 ? "forced pad" : c.force == 2 ? "forced kb" : c.force == 3 ? "flip (PS3_BTN_FORCE)" : "input used last");
+        printf("[btn] %s: L3 -> ps \"%s\" / xb \"%s\" / kb \"%s\", R3 -> ps \"%s\" / xb \"%s\" / kb \"%s\", style %s\n",
+               c.on ? "on" : "off (PS3_BTN_TEXT=0)",
+               c.txt[0][0], c.txt[0][2], c.txt[0][1], c.txt[1][0], c.txt[1][2], c.txt[1][1],
+               c.pad_style == 1 ? "ps" : c.pad_style == 2 ? "xbox" : "auto");
     return c;
 }
 
@@ -192,15 +205,19 @@ int bt_device(const BtCfg& c)
 {
     if (c.force == 1) return 0;
     if (c.force == 2) return 1;
+    if (c.force == 4) return 2;
     if (c.force == 3) {
         using namespace std::chrono;
         const auto ms = (unsigned long long)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        return (int)((ms / c.flip_ms) & 1);
+        return (int)((ms / c.flip_ms) % 3);
     }
 #ifdef _WIN32
-    return g_pad_last_kb == 1 ? 1 : 0;   /* -1 (no input yet) counts as controller */
+    if (g_pad_last_kb == 1) return 1;
+    if (c.pad_style == 1) return 0;
+    if (c.pad_style == 2) return 2;
+    return g_pad_last_type == 1 ? 2 : 0;
 #else
-    return 0;
+    return c.pad_style == 2 ? 2 : 0;
 #endif
 }
 
@@ -268,7 +285,7 @@ extern "C" void ppu_btn_text(ppu_context* ctx)
     else if (strcmp(t, "R3") == 0) orig = 1;
     else {
         bool ours = false;
-        for (int w = 0; w < 2 && !ours; w++) for (int d = 0; d < 2; d++) if (strcmp(t, c.txt[w][d]) == 0) { ours = true; break; }
+        for (int w = 0; w < 2 && !ours; w++) for (int d = 0; d < 3; d++) if (strcmp(t, c.txt[w][d]) == 0) { ours = true; break; }
         if (!ours) return;
     }
     const int dev = bt_device(c);
@@ -280,7 +297,7 @@ extern "C" void ppu_btn_text(ppu_context* ctx)
         if (orig >= 0) {
             /* the game's own "L3"/"R3": new object, or this address holds a new one */
             if (!e) e = bt_add(obj);
-            if (e->orig != orig || e->dev != -2) { e->orig = (uint8_t)orig; e->dev = -2; }
+            if (e->orig != orig || e->dev < 0 || strcmp(t, c.txt[e->orig][e->dev]) != 0) { e->orig = (uint8_t)orig; e->dev = -2; }
         } else {
             if (!e) return;                                         /* same text, but not an object we changed */
             if (strcmp(t, c.txt[e->orig][e->dev < 0 ? 0 : e->dev]) != 0 || e->dev < 0) { bt_drop(e); return; }
@@ -293,7 +310,8 @@ extern "C" void ppu_btn_text(ppu_context* ctx)
         e->dev = (int8_t)dev;
         if (c.log && g_logged < BT_LOG_CAP) {
             g_logged++;
-            printf("[btn] obj=0x%08X %s: \"%s\" -> \"%s\" (%s)%s\n", obj, k_orig[e->orig], t, want, dev ? "kb" : "pad",
+            printf("[btn] obj=0x%08X %s: \"%s\" -> \"%s\" (%s)%s\n", obj, k_orig[e->orig], t, want,
+                   dev == 1 ? "kb" : dev == 2 ? "xbox" : "ps",
                    g_logged == BT_LOG_CAP ? " [log cap reached]" : "");
             fflush(stdout);
         }

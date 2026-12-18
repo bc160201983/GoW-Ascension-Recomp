@@ -40,6 +40,13 @@ typedef struct rsx_fp_constant_block {
  * followed by a 16-bit half-word swap, yielding a host-order instruction
  * word. The decoder operates on host-order words. */
 u32 rsx_fp_read_word(const u8* p);
+/* fps240 cuts (2026-12-03): rsx_fp_read_word for callers in other files (the
+ * live draw's fragment-program key walk), inlined; the same result. */
+static inline u32 rsx_fp_read_word_inl(const u8* p)
+{
+    const u32 be = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+    return (be << 16) | (be >> 16);   /* 16-bit half-word swap */
+}
 u32 rsx_fp_sanitize_constant_word(u32 w);
 extern unsigned long long g_rsx_fp_nonfinite_constants;
 
@@ -141,6 +148,11 @@ int rsx_fp_decompile_buffered_shadow_ex(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
     const rsx_fp_shadow_desc shadow[16],
     char* out, u32 out_size, u32* out_constant_count);
+
+/* FPDYN v2 (rsx_fp_dyn.inc): lean state-free pixel shader text (buffered constants;
+ * per-draw state comes from cbuffer FPDyn b2, see rsx_fp_dyn_pack). */
+int rsx_fp_decompile_dyn(const u8* ucode, u32 max_bytes, u32 ctrl, u32 shadow_units, int alpha_on,
+                         char* out, u32 out_size, u32* out_constant_count, u32* out_static_2d_mask);
 
 /* Extract the exact runtime inline-CONST payload. Returns the slot count on
  * success or -1 for an unterminated/truncated/oversized program. */

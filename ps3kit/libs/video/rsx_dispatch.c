@@ -270,30 +270,33 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
  * is never read by the live draw's pipeline choice (get_pso), so changing it
  * does not count. Only what is certain is listed: */
 int rsx_dsp_pso_epoch_on;
-unsigned g_rsx_dsp_pso_epoch = 1;
-unsigned g_rsx_dsp_const_gen = 1;   /* every transform-constant write (LD_CB_GEN) */
-unsigned g_rsx_dsp_pso_last;     /* the register (index) whose change counted last */
+/* fps240 P1 step 3a (P1_TLS): the epochs are fields of g_rsx_dsp_ep_main, reached through t_rsx_dsp_ep (rsx_dispatch.h);
+ * every thread starts on the main copy (the same values and behaviour as before). The fields keep these starts:
+ * pso_epoch 1, const_gen 1 (every transform-constant write, LD_CB_GEN), pso_last 0 (the register (index) whose change
+ * counted last), and the ones below. */
+rsx_dsp_ep g_rsx_dsp_ep_main = { 1u, 0u, 1u, 1u, 0u, 1u, 1u, 1u };   /* pso_epoch, pso_last, const_gen, bind_epoch,
+                                                                   * bind_last, raster_epoch, vp_gen, pso_stable */
+RSX_DSP_TLS rsx_dsp_ep* t_rsx_dsp_ep = &g_rsx_dsp_ep_main;
 /* LD_DRAW_REUSE: every change of a register value except the ones that only
  * say where this draw's vertices and indices are, start it, upload program
  * words or constants (counted by g_rsx_dsp_const_gen and the program check),
  * or are the front end's references, reports, semaphores and clear values.
  * Texture offsets count here (a different texture is a different binding),
  * unlike for g_rsx_dsp_pso_epoch. */
-unsigned g_rsx_dsp_bind_epoch = 1;
-unsigned g_rsx_dsp_bind_last;   /* the register (index) whose change counted last */
+/* (g_rsx_dsp_bind_epoch: starts at 1; g_rsx_dsp_bind_last: the register (index) whose change counted last) */
 /* Cull mode, winding and polygon offset: read only by the pipeline choice
  * and the depth offset in the vertex constants (LD_ZBIAS_VS), which the reuse
  * works out again when this counter moved (God of War: Ascension flips
  * FRONT_FACE between EDGE segments of mirrored meshes and toggles the offset
  * for decals: ~25% of its draws). */
-unsigned g_rsx_dsp_raster_epoch = 1;
+/* (g_rsx_dsp_raster_epoch: starts at 1) */
 /* DRAW-COST (DRAWOPT_HEAD, rsx_live_draw.c): moves with every change of a transform-program word or of its start
  * (and at any seed or quiet-list change), while g_rsx_dsp_pso_epoch is counted. */
-unsigned g_rsx_dsp_vp_gen = 1;
+/* (g_rsx_dsp_vp_gen: starts at 1) */
 /* DRAW-COST (DRAWOPT_PSO, rsx_live_draw.c's pipeline-choice memo): moves with
  * g_rsx_dsp_pso_epoch, except for the registers made volatile
  * (rsx_dispatch_pso_volatile), whose values the memo compares itself. */
-unsigned g_rsx_dsp_pso_stable = 1;
+/* (g_rsx_dsp_pso_stable: starts at 1) */
 static u8 s_pso_vol[RSX_DSP_NUM_REGS];
 static u8 s_pso_quiet[RSX_DSP_NUM_REGS];
 static u8 s_bind_quiet[RSX_DSP_NUM_REGS];   /* 1: never counts, 2: counts in g_rsx_dsp_raster_epoch */
@@ -316,10 +319,12 @@ static void dsp_bind_quiet_init(void)
     s_bind_quiet[0x1830 >> 2] = s_bind_quiet[0x1834 >> 2] = s_bind_quiet[0x183C >> 2] = 2;   /* CULL_FACE, FRONT_FACE, CULL_FACE_ENABLE */
     s_bind_quiet[0x0A68 >> 2] = s_bind_quiet[0x0A78 >> 2] = s_bind_quiet[0x0A7C >> 2] = 2;   /* POLY_OFFSET_FILL_ENABLE, its slope and bias */
 }
+static void dsp_flags_rebuild(void);
 void rsx_dispatch_bind_quiet(u32 lo, u32 hi)
 {
     for (u32 m = lo & ~3u; m <= hi && (m >> 2) < RSX_DSP_NUM_REGS; m += 4) s_bind_quiet[m >> 2] = 1;
     g_rsx_dsp_vp_gen++;   /* DRAW-COST */
+    dsp_flags_rebuild();
 }
 void rsx_dispatch_pso_epoch_enable(void)
 {
@@ -355,6 +360,7 @@ void rsx_dispatch_pso_epoch_enable(void)
     for (u32 u = 0; u < 16; u++) s_pso_quiet[(0x1A00 + u * 0x20) >> 2] = 1;
     g_rsx_dsp_pso_epoch++;
     g_rsx_dsp_vp_gen++; g_rsx_dsp_pso_stable++;   /* DRAW-COST */
+    dsp_flags_rebuild();
     __atomic_store_n(&rsx_dsp_pso_epoch_on, 1, __ATOMIC_RELEASE);
 }
 /* DRAW-COST (DRAWOPT_PSO, rsx_live_draw.c): the registers the pipeline choice
@@ -375,6 +381,7 @@ void rsx_dispatch_pso_quiet(u32 lo, u32 hi)
 {
     for (u32 m = lo & ~3u; m <= hi && (m >> 2) < RSX_DSP_NUM_REGS; m += 4) s_pso_quiet[m >> 2] = 1;
     g_rsx_dsp_vp_gen++; g_rsx_dsp_pso_stable++;   /* DRAW-COST */
+    dsp_flags_rebuild();
 }
 /* DRAW-COST (DRAWOPT_PSO): registers [lo, hi] still count in
  * g_rsx_dsp_pso_epoch but not in g_rsx_dsp_pso_stable. */
@@ -382,6 +389,7 @@ void rsx_dispatch_pso_volatile(u32 lo, u32 hi)
 {
     for (u32 m = lo & ~3u; m <= hi && (m >> 2) < RSX_DSP_NUM_REGS; m += 4) s_pso_vol[m >> 2] = 1;
     g_rsx_dsp_pso_stable++;
+    dsp_flags_rebuild();
 }
 static inline void dsp_pso_note(const rsx_dispatch* rsx, u32 idx, u32 arg)
 {
@@ -485,7 +493,7 @@ static void dsp_method_effects(rsx_dispatch* rsx, u32 method, u32 arg)
             if (__builtin_expect(rsx_dsp_pso_epoch_on, 0) && rsx->vp[pos] != arg) {
                 g_rsx_dsp_pso_epoch++;   /* LD_PSO_SAME: the program changed */
                 g_rsx_dsp_vp_gen++; g_rsx_dsp_pso_stable++;   /* DRAW-COST: DRAWOPT_HEAD, DRAWOPT_PSO */
-                g_rsx_dsp_pso_last = M_VP_UPLOAD_INST >> 2;
+                            g_rsx_dsp_pso_last = M_VP_UPLOAD_INST >> 2;
                 g_rsx_dsp_bind_epoch++;  /* LD_DRAW_REUSE */
             }
             rsx->vp[pos] = arg;
@@ -602,6 +610,30 @@ static volatile int s_dsp_kind_ready;
  * uses s_dsp_kind_p = s_dsp_kind2 while W2_FIFO is active (rsx_dispatch_w2_set). */
 static u8 s_dsp_kind2[RSX_DSP_NUM_REGS];
 static const u8* s_dsp_kind_p = s_dsp_kind;
+/* fps240 RSX-CUT1: packed 1-byte-per-register table for hoisted batch loops.
+ * bits 0..1: kind (DSP_K_PLAIN=0, DSP_K_CONST=1, DSP_K_CHAIN=2)
+ * bit  2:    s_pso_quiet[idx] (0x04)
+ * bit  3:    s_pso_vol[idx]   (0x08)
+ * bits 4..5: s_bind_quiet[idx] (0=normal, 1=0x10 quiet, 2=0x20 raster)
+ * bit  6:    idx == (M_VP_START_FROM_ID >> 2) (0x40) */
+static u8 s_dsp_flags[RSX_DSP_NUM_REGS];
+static void dsp_flags_rebuild(void)
+{
+    const u8* kp = s_dsp_kind_p;
+    for (u32 i = 0; i < RSX_DSP_NUM_REGS; i++) {
+        u8 f = (kp[i] & 3u) |
+               (s_pso_quiet[i] ? 0x04u : 0u) |
+               (s_pso_vol[i] ? 0x08u : 0u) |
+               ((s_bind_quiet[i] & 3u) << 4);
+        if (i == (M_VP_START_FROM_ID >> 2)) f |= 0x40u;
+        s_dsp_flags[i] = f;
+    }
+}
+int rsx_dispatch_is_plain(u32 method)
+{
+    const u32 idx = (method & 0xFFFFCu) >> 2;
+    return idx < RSX_DSP_NUM_REGS && (s_dsp_flags[idx] & 3u) == DSP_K_PLAIN;
+}
 
 /* Does dsp_method_effects do anything for this (masked) method? Mirrors its
  * tests one for one. */
@@ -646,6 +678,7 @@ void rsx_dispatch_set_table(int on)
             s_dsp_kind[i] = dsp_kind_of(i << 2);
             s_dsp_kind2[i] = dsp_kind2_of(i << 2);
         }
+        dsp_flags_rebuild();
         __atomic_store_n(&s_dsp_kind_ready, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&rsx_dispatch_table, on ? 1 : 0, __ATOMIC_RELEASE);
@@ -717,6 +750,7 @@ void rsx_dispatch_w2_set(int on)
 {
     if (on && rsx_dispatch_table == 1 && s_dsp_kind_ready) s_dsp_kind_p = s_dsp_kind2;
     else s_dsp_kind_p = s_dsp_kind;
+    dsp_flags_rebuild();
 }
 int rsx_dispatch_w2_nop_run(rsx_dispatch* rsx, u32 count, u32 last_arg)
 {
@@ -766,7 +800,7 @@ int rsx_dispatch_w2_prog_run(rsx_dispatch* rsx, u32 type, u32 method, u32 count,
             if (__builtin_expect(rsx_dsp_pso_epoch_on, 0) && rsx->vp[pos] != arg) {
                 g_rsx_dsp_pso_epoch++;   /* LD_PSO_SAME: the program changed */
                 g_rsx_dsp_vp_gen++; g_rsx_dsp_pso_stable++;   /* DRAW-COST: DRAWOPT_HEAD, DRAWOPT_PSO */
-                g_rsx_dsp_pso_last = M_VP_UPLOAD_INST >> 2;
+                            g_rsx_dsp_pso_last = M_VP_UPLOAD_INST >> 2;
                 g_rsx_dsp_bind_epoch++;  /* LD_DRAW_REUSE */
             }
             rsx->vp[pos] = arg;
@@ -821,6 +855,125 @@ void rsx_dispatch_method_w2(rsx_dispatch* rsx, u32 method, u32 arg)
         }
     }
     dsp_w2_effects(rsx, method, arg);
+}
+
+/* fps240 RSX-CUT1 (RSX_DSP_BATCH=1): single-word step inside hoisted batch loops.
+ * Returns 1 normally, 2 after a DSP_K_CHAIN callback (caller reloads hoisted state/ready_flag). */
+static inline int dsp_w2_one_fast(rsx_dispatch* rsx, u32* regs, u32* seen, const u8* fltab,
+                                  rsx_dsp_ep* ep, int pso_on, u32 method, u32 arg)
+{
+    method &= 0xFFFFCu;
+    const u32 idx = method >> 2;
+    if (__builtin_expect(idx >= RSX_DSP_NUM_REGS, 0)) { dsp_w2_bad(method, arg); return 1; }
+    seen[idx]++;
+    const u8 fl = fltab[idx];
+    if (pso_on && regs[idx] != arg) {
+        if (!(fl & 0x04u)) {
+            ep->pso_epoch++;
+            ep->pso_last = idx;
+            if (!(fl & 0x08u)) ep->pso_stable++;
+        }
+        if (__builtin_expect((fl & 0x40u) != 0, 0)) ep->vp_gen++;
+        const u8 bq = (fl >> 4) & 3u;
+        if (!bq) { ep->bind_epoch++; ep->bind_last = idx; }
+        else if (bq == 2u) ep->raster_epoch++;
+    }
+    regs[idx] = arg;
+    const u8 k = fl & 3u;
+    if (__builtin_expect(k == DSP_K_PLAIN, 1)) return 1;
+    if (k == DSP_K_CONST) { dsp_w2_const(rsx, method, arg); return 1; }
+    dsp_w2_effects(rsx, method, arg);
+    return 2;
+}
+
+u32 rsx_dispatch_w2_pairs(rsx_dispatch* rsx, const u32* w, u32 n_pairs, const int* ready_flag)
+{
+    if (__builtin_expect(rsx_dispatch_table < 0, 0)) (void)dsp_table_decide();
+    if (__builtin_expect(rsx_dispatch_table != 1 || !s_dsp_kind_ready, 0)) {
+        u32 i = 0;
+        for (; i < n_pairs; i++) {
+            const u32 mm = w[2u * i];
+            if (mm & 0x80000000u) break;
+            rsx_dispatch_method_w2(rsx, mm, w[2u * i + 1u]);
+            if (ready_flag && !*ready_flag) { i++; break; }
+        }
+        return i;
+    }
+    u32* const regs = rsx->regs;
+    u32* const seen = rsx->seen;
+    const u8* const fltab = s_dsp_flags;
+    rsx_dsp_ep* ep = t_rsx_dsp_ep;
+    int pso_on = rsx_dsp_pso_epoch_on;
+    u32 i = 0;
+    for (; i < n_pairs; i++) {
+        const u32 mm = w[2u * i];
+        if (mm & 0x80000000u) break;
+        const int r = dsp_w2_one_fast(rsx, regs, seen, fltab, ep, pso_on, mm, w[2u * i + 1u]);
+        if (__builtin_expect(r == 2, 0)) {
+            if (ready_flag && !*ready_flag) { i++; break; }
+            pso_on = rsx_dsp_pso_epoch_on;
+            ep = t_rsx_dsp_ep;
+        }
+    }
+    return i;
+}
+
+void rsx_dispatch_w2_burst(rsx_dispatch* rsx, u32 type, u32 method, u32 count, const u32* args, const int* ready_flag)
+{
+    if (__builtin_expect(rsx_dispatch_table < 0, 0)) (void)dsp_table_decide();
+    const u32 step = type == 0 ? 4u : 0u;
+    if (__builtin_expect(rsx_dispatch_table != 1 || !s_dsp_kind_ready, 0)) {
+        u32 m = method;
+        for (u32 i = 0; i < count; i++, m += step) {
+            rsx_dispatch_method_w2(rsx, m, args[i]);
+            if (ready_flag && !*ready_flag) break;
+        }
+        return;
+    }
+    u32* const regs = rsx->regs;
+    u32* const seen = rsx->seen;
+    const u8* const fltab = s_dsp_flags;
+    rsx_dsp_ep* ep = t_rsx_dsp_ep;
+    int pso_on = rsx_dsp_pso_epoch_on;
+    u32 m = method;
+    for (u32 i = 0; i < count; i++, m += step) {
+        const int r = dsp_w2_one_fast(rsx, regs, seen, fltab, ep, pso_on, m, args[i]);
+        if (__builtin_expect(r == 2, 0)) {
+            if (ready_flag && !*ready_flag) break;
+            pso_on = rsx_dsp_pso_epoch_on;
+            ep = t_rsx_dsp_ep;
+        }
+    }
+}
+
+void rsx_dispatch_w2_burst_be(rsx_dispatch* rsx, u32 type, u32 method, u32 count, const u8* be, const int* ready_flag)
+{
+    if (__builtin_expect(rsx_dispatch_table < 0, 0)) (void)dsp_table_decide();
+    const u32 step = type == 0 ? 4u : 0u;
+    if (__builtin_expect(rsx_dispatch_table != 1 || !s_dsp_kind_ready, 0)) {
+        u32 m = method;
+        for (u32 i = 0; i < count; i++, m += step) {
+            u32 raw; memcpy(&raw, be + i * 4u, 4);
+            rsx_dispatch_method_w2(rsx, m, __builtin_bswap32(raw));
+            if (ready_flag && !*ready_flag) break;
+        }
+        return;
+    }
+    u32* const regs = rsx->regs;
+    u32* const seen = rsx->seen;
+    const u8* const fltab = s_dsp_flags;
+    rsx_dsp_ep* ep = t_rsx_dsp_ep;
+    int pso_on = rsx_dsp_pso_epoch_on;
+    u32 m = method;
+    for (u32 i = 0; i < count; i++, m += step) {
+        u32 raw; memcpy(&raw, be + i * 4u, 4);
+        const int r = dsp_w2_one_fast(rsx, regs, seen, fltab, ep, pso_on, m, __builtin_bswap32(raw));
+        if (__builtin_expect(r == 2, 0)) {
+            if (ready_flag && !*ready_flag) break;
+            pso_on = rsx_dsp_pso_epoch_on;
+            ep = t_rsx_dsp_ep;
+        }
+    }
 }
 
 /* ---- getters ----------------------------------------------------------- */

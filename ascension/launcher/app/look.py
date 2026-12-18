@@ -4,16 +4,18 @@ is built with (cards, rows, switches). What the pages do is in ui.py (Launcher,
 which takes these methods from Look)."""
 
 import ctypes
+from pathlib import Path
 import shutil
 import threading
 import time
 import webbrowser
 
-from .config import (ANISO_LEVELS, ASPECTS, CONFIG_FILE, DISPLAY_MODES, FPS_CAPS, FPS_LIMIT, FSR_MODES, GAME_ID,
+from .config import (ANISO_LEVELS, APP_NAME, ASPECTS, CONFIG_FILE, DISPLAY_MODES, FPS_CAPS, FPS_LIMIT, FSR_MODES, GAME_ID,
     GAME_WINDOWS, MAC, NEWS, ON_OFF, PRESETS, PRESET_NAMES, PRESET_NOTES, PRESET_ORDER, RENDERERS, RENDER_SCALES,
     ROOT, SCALE_FILTERS, SHARPEN_LEVELS, SHORT_LABELS, VERSION, VIBRANCE_LEVELS, VSYNC_MODES, WINDOWS, WINDOW_SIZES,
     fps_limit, fps_unlocked, save_settings)
-from .game import disc_info, missing, prebuild_mods, save_dir
+from .game import disc_info, disc_usrdir, missing, play_exe, prebuild_mods, save_dir
+from . import fpscan
 from .i18n import tr
 from . import updater
 from . import widgets as W
@@ -666,7 +668,23 @@ class Look:
                    command=lambda: self.choose_game_files('iso')).pack(side='left', padx=(8, 0))
         self.banner.bind('<Configure>', lambda _e: self.root.after_idle(self.draw_banner))
 
+        # Shader prebuild / driver-update warmup banner (first-start Yes/Later prompt, driver re-warm, or manual build).
+        self.shader_banner = W.Card(self, wrap, pady=10)
+        sb_top = tk.Frame(self.shader_banner.body, bg=PANEL)
+        sb_top.pack(fill='x')
+        self.home_shader_label = tk.Label(sb_top, text='', bg=PANEL, fg='#e6e0d4', font=(self.ui, 10))
+        self.home_shader_label.pack(side='left')
+        self.home_shader_stop = ttk.Button(sb_top, text=tr('Stop'), command=self.stop_shader_prebuild)
+        self.home_shader_stop.pack(side='right', padx=(6, 0))
+        self.home_shader_skip = ttk.Button(sb_top, text=tr('Skip & Play'), style='Accent.TButton',
+                                           command=self.skip_and_play_shaders)
+        self.home_shader_skip.pack(side='right')
+        self.home_shader_bar = ttk.Progressbar(self.shader_banner.body, style='Horizontal.TProgressbar',
+                                               mode='determinate', maximum=100, value=0)
+        self.shader_banner_shown = False
+
         cols = tk.Frame(wrap, bg=W.PAGE)
+        self.home_cols = cols
         cols.pack(fill='x', pady=(px(14), 0))
         for i, weight in enumerate((13, 10, 10)):
             cols.columnconfigure(i, weight=weight, uniform='home')
@@ -766,7 +784,15 @@ class Look:
                   ' '.join(x for x in (tr(info[2]) if info[2] else info[0], info[1]) if x) if info and not gone
                   else tr('Not found'), bad=True)
         shipped = (ROOT / 'scratch' / 'rsx_shader_cache_v2' / 'pso_recipes_ship_v1.bin').is_file()
-        self.mark('shaders', shipped, tr('Ready') if shipped else tr('Built while you play'))
+        kind, info_s = (fpscan.status(ROOT / 'scratch' / 'rsx_shader_cache_v2', s.get('game_exe', ''))
+                        if self.has('LD_FP_PREBUILD_ONLY') else (None, None))
+        if kind == 'warmed' and isinstance(info_s, dict):
+            st_lbl = tr('All prebuilt ({count})', count=info_s.get('n_vs', 0) + info_s.get('n_ps', 0))
+        elif kind == 'pack':
+            st_lbl = tr('All prebuilt')
+        else:
+            st_lbl = tr('Ready') if shipped else tr('Built while you play')
+        self.mark('shaders', shipped or kind is not None, st_lbl)
         pad = pad_connected()
         self.mark('pad', bool(pad), tr('Connected') if pad else tr('Keyboard') if pad is None else tr('Not found'))
         when = last_save()
@@ -1129,6 +1155,16 @@ class Look:
                 self.section(f, tr('Shaders'))
             self.check(f, 'gp_pull', tr('GPU vertex decoding (experimental, faster in busy scenes)'),
                        tr("The graphics card decodes the game's 3D model data itself instead of the processor. Faster in busy scenes, mostly on PCs with few CPU cores. Experimental: turn it off if something looks wrong."), badge=tr('NEW'))
+        if self.has('LD_FP_PREBUILD_ONLY'):   # FPDYN v2 + full VS + GPU driver warmup
+            if not (self.has('LD_UBER') or self.has('GP_PULL')):
+                self.section(f, tr('Shaders'))
+            self.shader_line = self.note(f, self.shader_status_text(), top=8)
+            self.shader_bar = self.ttk.Progressbar(f, style='Horizontal.TProgressbar', mode='determinate', maximum=100, value=0)
+            _h, (self.shader_button, self.shader_skip_button) = self.buttons(
+                f, [(tr('Prebuild all shaders'), self.build_all_shaders), (tr('Skip & Play'), self.skip_and_play_shaders)])
+            self.shader_skip_button.configure(state='disabled')
+            self.note(f, tr('Extracts and compiles all vertex and pixel shaders locally from your own game files, then warms your GPU driver (~8-12 min once on 4 cores; re-warms automatically after a GPU driver update). You can press Skip & Play to start right away while it finishes in the background.'), top=4)
+        self.build_texpack(f)   # 2026-11-24: HD texture pack (ui.py; app/texpack.py)
         later = [(title, tr('not available yet')) for sw, title in (
             ('PS3_RSX_RENDERER', tr('Renderer (RPCS3 Vulkan / OpenGL)')), ('PS3_RENDER_SCALE', tr('Internal resolution')),
             ('PS3_ANISO', tr('Anisotropic filtering')), ('PS3_ASPECT', tr('Aspect ratio')),
@@ -1138,6 +1174,215 @@ class Look:
             self.unavailable(f, later, tr("This build draws with ps3recomp's live-draw renderer (Direct3D 12). "
                                           "These options come with RPCS3's renderer, which is not "
                                           'part of this build yet; they show up here once the game supports them.'))
+
+    def shader_status_text(self):
+        kind, val = fpscan.status(ROOT / 'scratch' / 'rsx_shader_cache_v2', {**self.s, **self.gather()}.get('game_exe', ''))
+        if kind == 'warmed' and isinstance(val, dict):
+            return tr('All shaders prebuilt & GPU-warmed ({vs} VS, {ps} PS).', vs=val.get('n_vs', 0), ps=val.get('n_ps', 0))
+        if kind == 'pack':
+            return tr('Pixel shaders: all prebuilt (shader pack, {mb} MB).', mb=val)
+        return tr('All shaders: not prebuilt yet (unvisited areas compile on first sight).')
+
+    def _show_shader_banner(self, show):
+        if not hasattr(self, 'shader_banner'):
+            return
+        if show and not getattr(self, 'shader_banner_shown', False):
+            self.shader_banner.pack(fill='x', pady=(self.px(12), 0), before=self.home_cols)
+            self.shader_banner_shown = True
+        elif not show and getattr(self, 'shader_banner_shown', False):
+            self.shader_banner.pack_forget()
+            self.shader_banner_shown = False
+
+    def stop_shader_prebuild(self):
+        if getattr(self, 'shader_stop', None) is not None:
+            self.shader_stop.set()
+
+    def skip_and_play_shaders(self):
+        """Lower prebuilder to idle priority in background and launch the game immediately."""
+        fpscan.set_background(True)
+        if hasattr(self, 'home_shader_skip'):
+            self.home_shader_skip.configure(state='disabled')
+        if hasattr(self, 'shader_skip_button'):
+            self.shader_skip_button.configure(state='disabled')
+        if not self.process and not self.preparing:
+            self.play()
+
+    def check_shaders_startup(self):
+        """Detect first start (missing cache) or GPU driver update (stale warmup stamp) in <30 ms."""
+        if not self.has('LD_FP_PREBUILD_ONLY', 'LD_FP_WARM_CHECK'):
+            return
+        if (getattr(self, 'shader_stop', None) is not None or getattr(self, '_shader_probe_busy', False)
+                or self.process or self.preparing):
+            return
+        s = {**self.s, **self.gather()}
+        exe = play_exe(s)
+        usr = disc_usrdir(s)
+        iso = s.get('disc_iso', '')
+        have_disc = usr.is_dir() or bool(WINDOWS and iso and Path(iso).is_file())
+        cache = ROOT / 'scratch' / 'rsx_shader_cache_v2'
+        self._shader_probe_busy = True
+
+        def probe():
+            st, info = fpscan.check_driver(cache, exe, ROOT)
+            self.root.after(0, self._on_shader_startup_check, st, info, have_disc)
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _shader_banner_mode(self, asking):
+        """Switch Home shader banner between first-start Yes/Later prompt and active progress bar."""
+        if not hasattr(self, 'shader_banner'):
+            return
+        if asking:
+            self.home_shader_skip.configure(text=tr('Yes'), state='normal',
+                                            command=self._accept_first_start_shaders)
+            self.home_shader_stop.configure(text=tr('Later'), state='normal',
+                                            command=self._dismiss_first_start_shaders)
+            if self.home_shader_bar.winfo_ismapped():
+                self.home_shader_bar.pack_forget()
+        else:
+            self.home_shader_skip.configure(text=tr('Skip & Play'),
+                                            state='disabled' if self.process else 'normal',
+                                            command=self.skip_and_play_shaders)
+            self.home_shader_stop.configure(text=tr('Stop'), state='normal',
+                                            command=self.stop_shader_prebuild)
+            if not self.home_shader_bar.winfo_ismapped():
+                self.home_shader_bar.pack(fill='x', pady=(self.px(6), 0))
+
+    def _accept_first_start_shaders(self):
+        self.build_all_shaders(rewarm_only=False, auto_reason='first_start')
+
+    def _dismiss_first_start_shaders(self):
+        self._show_shader_banner(False)
+
+    def _on_shader_startup_check(self, st, info, have_disc):
+        self._shader_probe_busy = False
+        if getattr(self, 'shader_stop', None) is not None or getattr(self, 'closing', False):
+            return
+        if st == 'stale':
+            # Driver or GPU changed: re-warm automatically (Phase 1 DXC skips in <1 s).
+            reason = info.get('reason', 'driver_changed')
+            self.build_all_shaders(rewarm_only=True, auto_reason=reason)
+        elif st == 'missing' and have_disc:
+            # First start: ask ONCE (Yes / Later); never auto-start without asking and never touch settings.json.
+            cache = ROOT / 'scratch' / 'rsx_shader_cache_v2'
+            flag = cache / 'fpdyn_prompted_v2.flag'
+            if flag.is_file():
+                return
+            try:
+                cache.mkdir(parents=True, exist_ok=True)
+                flag.write_text('1\n', encoding='utf-8')
+            except OSError:
+                pass
+            if hasattr(self, 'home_shader_label'):
+                self.home_shader_label.configure(
+                    text=tr('Build shaders now? (~10 min, ~3 GB, fewer stutters in new areas)'))
+            self._shader_banner_mode(asking=True)
+            self._show_shader_banner(True)
+
+    def build_all_shaders(self, rewarm_only=False, auto_reason=None):
+        if getattr(self, 'shader_stop', None) is not None:
+            self.shader_stop.set()
+            return
+        s = {**self.s, **self.gather()}
+        exe = play_exe(s)
+        usr = disc_usrdir(s)
+        iso = s.get('disc_iso', '')
+        need_mount = not rewarm_only and not usr.is_dir() and bool(WINDOWS and iso and Path(iso).is_file())
+        if not rewarm_only and not usr.is_dir() and not need_mount:
+            if not auto_reason:
+                self.messagebox.showerror(APP_NAME, tr('The disc was not found ({path}).', path=usr))
+            return
+        extra = []
+        hdd_game = ROOT / 'gamedata' / 'dev_hdd0' / 'game'
+        if hdd_game.is_dir():
+            for d in sorted(hdd_game.iterdir()):
+                u = d / 'USRDIR'
+                if u.is_dir():
+                    extra.append(str(u))
+        self.shader_stop = threading.Event()
+        if hasattr(self, 'shader_button'):
+            self.shader_button.configure(text=tr('Stop'))
+        if hasattr(self, 'shader_skip_button'):
+            self.shader_skip_button.configure(state='disabled' if self.process else 'normal')
+        self._shader_banner_mode(asking=False)
+        if hasattr(self, 'shader_bar') and not self.shader_bar.winfo_ismapped():
+            self.shader_bar.pack(fill='x', pady=(self.px(4), self.px(4)), after=self.shader_line)
+        prefix = ''
+        if auto_reason == 'driver_changed':
+            prefix = tr('GPU driver updated — re-warming shaders: ')
+        elif auto_reason == 'gpu_changed':
+            prefix = tr('New GPU detected — re-warming shaders: ')
+        elif auto_reason == 'first_start':
+            prefix = tr('First-time shader setup (press Skip & Play to start now): ')
+        init_txt = prefix + (tr('Warming GPU driver…') if rewarm_only else tr('Preparing shaders…'))
+        if hasattr(self, 'home_shader_label'):
+            self.home_shader_label.configure(text=init_txt)
+        if hasattr(self, 'home_shader_bar'):
+            self.home_shader_bar.configure(value=0)
+        if hasattr(self, 'shader_bar'):
+            self.shader_bar.configure(value=0)
+        if hasattr(self, 'shader_line'):
+            self.shader_line.configure(text=init_txt)
+        self._show_shader_banner(True)
+
+        def report(what, v):
+            bg_note = tr(' (background)') if self.process else ''
+            if what == 'reading':
+                body = tr('Reading game archives: {done} of {total}…', **v)
+            elif what == 'warming':
+                body = tr('Warming GPU driver: {percent}% ({done}/{total})…', **v)
+            else:
+                body = tr('Compiling shaders: {percent}% ({compiled} new)…', **v)
+            text = prefix + body + bg_note
+            ov = v.get('overall', 0)
+
+            def apply(t=text, pct=ov):
+                if hasattr(self, 'shader_line'):
+                    self.shader_line.configure(text=t)
+                if hasattr(self, 'home_shader_label'):
+                    self.home_shader_label.configure(text=t)
+                if hasattr(self, 'shader_bar'):
+                    self.shader_bar.configure(value=pct)
+                if hasattr(self, 'home_shader_bar'):
+                    self.home_shader_bar.configure(value=pct)
+            self.root.after(0, apply)
+
+        def work():
+            try:
+                scan_usr = usr
+                if need_mount:
+                    from . import gamefiles
+                    root = gamefiles.ensure_mounted(s)
+                    scan_usr = disc_usrdir({**s, 'disc_dir': str(root)})
+                if not rewarm_only and not scan_usr.is_dir():
+                    raise OSError(tr('The disc was not found ({path}).', path=scan_usr))
+                ok, v = fpscan.build_all(scan_usr, ROOT / 'scratch' / 'rsx_shader_cache_v2', exe, ROOT, report,
+                                         self.shader_stop, extra_dirs=extra, rewarm_only=rewarm_only,
+                                         background=bool(self.process))
+            except Exception as e:
+                ok, v = False, {'why': str(e)[:120]}
+            self.root.after(0, self.shaders_built, ok, v)
+        threading.Thread(target=work, daemon=True).start()
+
+    def shaders_built(self, ok, v):
+        self.shader_stop = None
+        if hasattr(self, 'shader_button'):
+            self.shader_button.configure(text=tr('Prebuild all shaders'))
+        if hasattr(self, 'shader_skip_button'):
+            self.shader_skip_button.configure(state='disabled')
+        if hasattr(self, 'shader_bar') and self.shader_bar.winfo_ismapped():
+            self.shader_bar.pack_forget()
+        self._show_shader_banner(False)
+        if ok:
+            text = tr('All shaders prebuilt & GPU-warmed ({vs} VS, {ps} PS; {compiled} new, {there} cached).', **v)
+        elif v.get('why') == 'stopped':
+            text = tr('Stopped. The shaders built so far are kept.')
+        else:
+            text = tr('Shader prebuild did not finish ({why}). The game builds remaining shaders while you play.',
+                      why=v.get('why') or tr('{failed} failed', failed=v.get('failed', '?')))
+        if hasattr(self, 'shader_line'):
+            self.shader_line.configure(text=text)
+        self.refresh_status(text)
+        self.refresh_home(checks=True)
 
     # ---- state ------------------------------------------------------------------------------
     def watch_changes(self):
@@ -1156,11 +1401,14 @@ class Look:
         paths = tuple(self.vars[k].get() for k in ('game_exe', 'eboot', 'disc_dir', 'disc_iso') if k in self.vars)
         summary = self.summary({**self.s, **values})
         self.ticks = getattr(self, 'ticks', 0) + 1
-        changed = paths != getattr(self, 'watched_paths', paths) or summary != getattr(self, 'watched_summary', summary)
+        paths_changed = paths != getattr(self, 'watched_paths', paths)
+        changed = paths_changed or summary != getattr(self, 'watched_summary', summary)
         if changed and not (self.process or self.preparing or self.patch_proc):
             self.refresh_status()
             if self.current == 'home':
                 self.draw_banner()
+            if paths_changed:
+                self.check_shaders_startup()
         look = tuple(values.get(k) for k in ('render_scale', 'fps_cap', 'smaa', 'fsr', 'sharpen', 'aniso'))
         checks = self.current == 'home' and self.ticks % 8 == 0 and not self.process
         if look != getattr(self, 'watched_look', None) or checks:

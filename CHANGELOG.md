@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.0 (pre-release), 2026-12-19
+
+### Faster
+- **Multi-core boost:** much higher frame rates on most CPUs. On our test PC, Chapter 10 went from about 49 to 83 fps on
+  4 cores, 60 to 104 fps on 6 cores and 70 to 146 fps on 16 cores; the prison rooftop from 73 to 111 fps on 16 cores.
+  The launcher turns it on by itself for 8 or more cores (Advanced → Performance → **Multi-core boost**).
+- **Older processors without AVX2** (Intel Core 2nd/3rd gen, AMD FX): the second build, AscensionRecomp.sse.exe, is now
+  about 2 to 4 times faster. On 4 cores: prison rooftop 12 → 40 fps, heavy fight 28 → 60 fps, Chapter 10 16 → 58 fps.
+- **Faster HD texture loading:** textures from an HD texture pack stream in the background with much smaller hitches.
+
+### Fewer stutters: shader prebuild
+- On first start the launcher offers to **build all shaders now** from your own game files (about 10 minutes once on a
+  4-core PC, about 3 GB of disk). After that, new areas stutter much less. You can press **Skip & Play** and play while it
+  finishes in the background. After a GPU driver update it rebuilds the GPU part by itself.
+- Graphics → Shaders shows the state and lets you build again.
+
+### Button icons
+- **Automatic icons:** the game now switches between PlayStation, Xbox and keyboard pictures by itself, by what you last
+  used. Controls page → **Controller button icons**: Automatic, PlayStation or Xbox.
+- The A and Y letters on the orange button stones should now stand upright like B and X.
+
+### HD texture packs
+- The launcher can load an HD texture pack (no pack is included in the download).
+
+### Fixes
+- **Updates:** the launcher's update check works again without a GitHub token. Players on 0.2.2 need to download this
+  version by hand once; after that, updates install from the launcher.
+- **720p shadows:** shadows were in the wrong place at 720p with the new shader path; fixed.
+
+### Known issues
+- AMD graphics: the shader prebuild is tested on NVIDIA; on AMD it is only lightly tested. Please report how it goes.
+- Voice chat is still not in this release (hidden in the menus).
+- Frame rate limit: the in-game menu still stops at 120 fps / Unlocked (no 240 entry yet).
+
 ## 0.2.2 (beta), 2026-12-11
 
 ### Button icons

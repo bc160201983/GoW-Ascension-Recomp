@@ -166,19 +166,35 @@ extern int rsx_dispatch_table;
  * uploads), a transform program word that changes, a seed. Off (the default):
  * one predictable branch per method, nothing counted. */
 extern int rsx_dsp_pso_epoch_on;
-extern unsigned g_rsx_dsp_pso_epoch;
-extern unsigned g_rsx_dsp_pso_last;
+/* fps240 P1 step 3a (P1_TLS, 2026-12-05): the epochs below live in one struct reached through a thread-local
+ * pointer. Every thread points at g_rsx_dsp_ep_main (the values and behaviour of before); with P1_TLS=1 each P1
+ * recorder thread points at its own copy, handed over by copy where the translation moves between threads
+ * (rsx_p1.inc). The names stay: each is a macro for its field. */
+typedef struct rsx_dsp_ep {
+    unsigned pso_epoch, pso_last, const_gen, bind_epoch, bind_last, raster_epoch, vp_gen, pso_stable;
+} rsx_dsp_ep;
+#if defined(_WIN32)
+#define RSX_DSP_TLS __declspec(thread)
+#elif defined(__cplusplus)
+#define RSX_DSP_TLS thread_local
+#else
+#define RSX_DSP_TLS _Thread_local
+#endif
+extern rsx_dsp_ep g_rsx_dsp_ep_main;
+extern RSX_DSP_TLS rsx_dsp_ep* t_rsx_dsp_ep;
+#define g_rsx_dsp_pso_epoch    (t_rsx_dsp_ep->pso_epoch)
+#define g_rsx_dsp_pso_last     (t_rsx_dsp_ep->pso_last)
 /* Counts every transform-constant write (upload window, seed): the live
  * draw's "constants unchanged since the last block" test (LD_CB_GEN). */
-extern unsigned g_rsx_dsp_const_gen;
-extern unsigned g_rsx_dsp_bind_epoch;   /* LD_DRAW_REUSE: binding-relevant register changes */
-extern unsigned g_rsx_dsp_bind_last;
-extern unsigned g_rsx_dsp_raster_epoch;   /* LD_DRAW_REUSE: cull mode / winding changes */
-extern unsigned g_rsx_dsp_vp_gen;              /* DRAW-COST: transform program words or start changed */
+#define g_rsx_dsp_const_gen    (t_rsx_dsp_ep->const_gen)
+#define g_rsx_dsp_bind_epoch   (t_rsx_dsp_ep->bind_epoch)     /* LD_DRAW_REUSE: binding-relevant register changes */
+#define g_rsx_dsp_bind_last    (t_rsx_dsp_ep->bind_last)
+#define g_rsx_dsp_raster_epoch (t_rsx_dsp_ep->raster_epoch)   /* LD_DRAW_REUSE: cull mode / winding changes */
+#define g_rsx_dsp_vp_gen       (t_rsx_dsp_ep->vp_gen)         /* DRAW-COST: transform program words or start changed */
 /* DRAW-COST (DRAWOPT_PSO): g_rsx_dsp_pso_epoch without the volatile registers.
  * Like the other epochs, a split of the FIFO walk (WALK_PIPE) must hand the
  * draw side the values these counters had at that draw (g_rsx_dsp_vp_gen too). */
-extern unsigned g_rsx_dsp_pso_stable;
+#define g_rsx_dsp_pso_stable   (t_rsx_dsp_ep->pso_stable)
 void rsx_dispatch_bind_quiet(u32 lo, u32 hi);   /* registers the reuse checks another way */
 void rsx_dispatch_pso_epoch_enable(void);
 /* Registers [lo, hi] (method offsets) stop counting too: the live draw knows
@@ -194,6 +210,15 @@ int rsx_dispatch_w2_const_run(rsx_dispatch* rsx, u32 method, u32 count, const u3
 int rsx_dispatch_w2_prog_run(rsx_dispatch* rsx, u32 type, u32 method, u32 count, const u32* args);
 /* WALK2 cut 3b (W2_LEAN): rsx_dispatch_method with the rare work out of line (same effects). */
 void rsx_dispatch_method_w2(rsx_dispatch* rsx, u32 method, u32 arg);
+/* fps240 RSX-CUT1 (RSX_DSP_BATCH=1): hoisted batch dispatch with packed per-register flags.
+ * rsx_dispatch_w2_pairs: consumes consecutive non-packet (method, arg) pairs (stops before
+ *   any pair with method & 0x80000000u or if ready_flag becomes 0 after a CHAIN call); returns pairs consumed.
+ * rsx_dispatch_w2_burst: dispatches `count` host-endian args for a single packet (type 0 inc / type 2 non-inc).
+ * rsx_dispatch_w2_burst_be: same, reading big-endian words directly from guest memory `be`. */
+u32  rsx_dispatch_w2_pairs(rsx_dispatch* rsx, const u32* w, u32 n_pairs, const int* ready_flag);
+void rsx_dispatch_w2_burst(rsx_dispatch* rsx, u32 type, u32 method, u32 count, const u32* args, const int* ready_flag);
+void rsx_dispatch_w2_burst_be(rsx_dispatch* rsx, u32 type, u32 method, u32 count, const u8* be, const int* ready_flag);
+int  rsx_dispatch_is_plain(u32 method);
 
 
 /* ---- decoded state getters -------------------------------------------- */
