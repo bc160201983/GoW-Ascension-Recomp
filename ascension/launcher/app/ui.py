@@ -29,6 +29,7 @@ from .native import mac_dock, register_font
 from . import social
 from . import updater
 from . import texpack
+from . import fpscan
 from . import button_icons
 from . import widgets as W
 from .look import (ACCENT, ACCENT_HI, BG, CARD, GOLD, LINE, LOG_BG, LOG_FG, MUTED, OFF, PAGES, PANEL, TEXT, Look,
@@ -286,7 +287,7 @@ class Launcher(Look):
 
     def check_running_elsewhere(self):
         """A copy of the game started elsewhere (run.ps1, --play): say so."""
-        if game_running(play_exe(self.s)):
+        if game_running(play_exe(self.s), prebuild_ok=True):
             self.root.after(0, lambda: not self.process and self.refresh_status(
                 tr('The game is already running (started elsewhere); PLAY works once it is closed.')))
 
@@ -2523,7 +2524,7 @@ class Launcher(Look):
         if split:
             self.offer_join(split)
             return
-        if game_running(play_exe(self.s)):
+        if game_running(play_exe(self.s), prebuild_ok=True):
             self.messagebox.showerror(APP_NAME, tr('The game is already running (started elsewhere). Only one copy '
                                                    'can run at a time: close it first.'))
             return

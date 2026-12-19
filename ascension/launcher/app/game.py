@@ -70,9 +70,11 @@ def runtime_switches(exe):
     return found
 
 
-def game_running(exe):
+def game_running(exe, prebuild_ok=False):
     """Whether a copy of the game is already running (started by this launcher
-    or elsewhere, e.g. scripts\\windows\\run.ps1): only one may run at a time."""
+    or elsewhere, e.g. scripts\\windows\\run.ps1): only one may run at a time.
+    prebuild_ok: this launcher's own shader prebuild (the same exe, no game in it) does
+    not count, so Skip & Play can start the game beside it."""
     # Development PCs: while a save-protected test run has the player's save slot swapped out
     # (build/SAVE_RESTORE_PENDING, removed when the slot is put back and verified), PLAY must not
     # start a second game on the test save. The file never exists in a player's install.
@@ -92,7 +94,14 @@ def game_running(exe):
     # "ИНФОРМАЦИЯ: ..." in cp866), which the launcher's Python (UTF-8 mode) cannot decode;
     # that error stopped PLAY before the game started, with no message and no log. The
     # image name in the CSV is ASCII in every language.
-    return f'"{Path(exe).name.lower()}"'.encode('ascii', 'replace') in out.lower()
+    name = f'"{Path(exe).name.lower()}"'.encode('ascii', 'replace')
+    found = [line for line in out.lower().splitlines() if name in line]
+    if prebuild_ok:
+        from . import fpscan
+        p = fpscan.running           # read after the list was taken
+        if p is not None:
+            found = [line for line in found if b',"%d",' % p.pid not in line]
+    return bool(found)
 
 
 def _post_close(pid):

@@ -721,5 +721,6 @@
   "Automatic PlayStation / Xbox / keyboard icons": "Ícones automáticos de PlayStation / Xbox / teclado",
   "Old CPUs without AVX2: 2-4x faster": "Processadores antigos sem AVX2: de 2 a 4 vezes mais rápido",
   "HD texture packs": "Pacotes de texturas HD",
-  "Updates without a GitHub token": "Atualizações sem token do GitHub"
+  "Updates without a GitHub token": "Atualizações sem token do GitHub",
+  "Fixed: PLAY and the shader prebuild buttons": "Corrigido: JOGAR e os botões de pré-compilação de shaders"
 }

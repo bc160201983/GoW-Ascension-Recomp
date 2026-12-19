@@ -25,7 +25,7 @@ anyone can run (no Sony servers): see [Online multiplayer](#online-multiplayer).
 
 ## Download (ready to play)
 
-The [Releases](../../releases) page has **GodOfWarAscension-0.5.0-windows.zip** (pre-release; 0.2.2 is the last stable one): extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
+The [Releases](../../releases) page has **GodOfWarAscension-0.5.1-windows.zip** (pre-release; 0.2.2 is the last stable one): extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
 
 The ready-made build includes the hand-written native SPU code, so it is faster in heavy fights than a build made from this source alone.
 

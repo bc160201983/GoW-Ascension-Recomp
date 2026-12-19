@@ -34,7 +34,8 @@ WARM_PROGRESS = re.compile(r'\[fpdyn-prebuild\] warm: (\d+)/(\d+) \(ok (\d+), fa
 WARM_DONE = re.compile(r'\[fpdyn-prebuild\] WARM DONE: (?:already warmed for .*?\((\d+) VS, (\d+) PS|vs (\d+), ps (\d+), ok (\d+), fail (\d+))')
 CHECK_LINE = re.compile(r'\[fpdyn-check\] (OK|STALE|MISSING)(?: reason=(\S+))?(?: vs=(\d+) ps=(\d+))?.*?gpu=(.*)$')
 
-running = None   # active prebuild subprocess (checked by Launcher.play and Launcher.close)
+running = None   # active prebuild subprocess (game.game_running leaves it out for PLAY)
+bg_wanted = False   # wanted priority: kept for a prebuild whose process has not started yet (still reading archives)
 
 
 class _Psarc:
@@ -322,6 +323,8 @@ def _remove_temp_files(cache, pid):
 
 def set_background(bg=True):
     """Lower running prebuilder to IDLE_PRIORITY_CLASS while the game plays, or restore BELOW_NORMAL."""
+    global bg_wanted
+    bg_wanted = bool(bg)
     p = running
     if p is None or os.name != 'nt' or p.poll() is not None:
         return False
@@ -397,9 +400,11 @@ def build_all(usrdir, cache_dir, game_exe, cwd, report, stop, extra_dirs=(), rew
     flags = (0x08000000 | prio_flag) if os.name == 'nt' else 0
     p = subprocess.Popen([str(game_exe)], cwd=str(cwd), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                          creationflags=flags, text=True, errors='replace')
-    job = _kill_with_launcher(p)   # noqa: F841
     global running
     running = p
+    job = _kill_with_launcher(p)   # noqa: F841
+    if bg_wanted:   # Skip & Play was pressed while the archives were still being read
+        set_background(True)
 
     def watch():
         stop.wait()

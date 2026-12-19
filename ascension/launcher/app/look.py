@@ -1159,10 +1159,13 @@ class Look:
             if not (self.has('LD_UBER') or self.has('GP_PULL')):
                 self.section(f, tr('Shaders'))
             self.shader_line = self.note(f, self.shader_status_text(), top=8)
-            self.shader_bar = self.ttk.Progressbar(f, style='Horizontal.TProgressbar', mode='determinate', maximum=100, value=0)
+            b = self.body(f)         # the card lays its rows out with grid: the bar gets a row of its own, hidden until a build runs
+            self.shader_bar = self.ttk.Progressbar(b, style='Horizontal.TProgressbar', mode='determinate', maximum=100, value=0)
+            self.shader_bar.grid(row=b.grid_size()[1], column=0, columnspan=2, sticky='we', pady=(self.px(4), self.px(4)))
             _h, (self.shader_button, self.shader_skip_button) = self.buttons(
                 f, [(tr('Prebuild all shaders'), self.build_all_shaders), (tr('Skip & Play'), self.skip_and_play_shaders)])
             self.shader_skip_button.configure(state='disabled')
+            self.shader_bar.grid_remove()     # after the buttons took the row below it
             self.note(f, tr('Extracts and compiles all vertex and pixel shaders locally from your own game files, then warms your GPU driver (~8-12 min once on 4 cores; re-warms automatically after a GPU driver update). You can press Skip & Play to start right away while it finishes in the background.'), top=4)
         self.build_texpack(f)   # 2026-11-24: HD texture pack (ui.py; app/texpack.py)
         later = [(title, tr('not available yet')) for sw, title in (
@@ -1236,16 +1239,14 @@ class Look:
                                             command=self._accept_first_start_shaders)
             self.home_shader_stop.configure(text=tr('Later'), state='normal',
                                             command=self._dismiss_first_start_shaders)
-            if self.home_shader_bar.winfo_ismapped():
-                self.home_shader_bar.pack_forget()
+            self.home_shader_bar.pack_forget()
         else:
             self.home_shader_skip.configure(text=tr('Skip & Play'),
                                             state='disabled' if self.process else 'normal',
                                             command=self.skip_and_play_shaders)
             self.home_shader_stop.configure(text=tr('Stop'), state='normal',
                                             command=self.stop_shader_prebuild)
-            if not self.home_shader_bar.winfo_ismapped():
-                self.home_shader_bar.pack(fill='x', pady=(self.px(6), 0))
+            self.home_shader_bar.pack(fill='x', pady=(self.px(6), 0))
 
     def _accept_first_start_shaders(self):
         self.build_all_shaders(rewarm_only=False, auto_reason='first_start')
@@ -1304,8 +1305,8 @@ class Look:
         if hasattr(self, 'shader_skip_button'):
             self.shader_skip_button.configure(state='disabled' if self.process else 'normal')
         self._shader_banner_mode(asking=False)
-        if hasattr(self, 'shader_bar') and not self.shader_bar.winfo_ismapped():
-            self.shader_bar.pack(fill='x', pady=(self.px(4), self.px(4)), after=self.shader_line)
+        if hasattr(self, 'shader_bar'):
+            self.shader_bar.grid()
         prefix = ''
         if auto_reason == 'driver_changed':
             prefix = tr('GPU driver updated — re-warming shaders: ')
@@ -1365,12 +1366,13 @@ class Look:
 
     def shaders_built(self, ok, v):
         self.shader_stop = None
+        fpscan.bg_wanted = False     # the next build starts at its normal priority
         if hasattr(self, 'shader_button'):
             self.shader_button.configure(text=tr('Prebuild all shaders'))
         if hasattr(self, 'shader_skip_button'):
             self.shader_skip_button.configure(state='disabled')
-        if hasattr(self, 'shader_bar') and self.shader_bar.winfo_ismapped():
-            self.shader_bar.pack_forget()
+        if hasattr(self, 'shader_bar'):
+            self.shader_bar.grid_remove()
         self._show_shader_banner(False)
         if ok:
             text = tr('All shaders prebuilt & GPU-warmed ({vs} VS, {ps} PS; {compiled} new, {there} cached).', **v)

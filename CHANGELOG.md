@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1 (pre-release), 2026-12-19
+
+Fixes the launcher of 0.5.0. If you have 0.5.0, please update: the game itself is the same.
+
+### Fixed
+- **"The launcher hit an error: ... isn't packed"** after pressing **Yes** (Build shaders now?) or **Prebuild all shaders**. The shader build never started in 0.5.0; it works now.
+- **"NameError: name 'fpscan' is not defined"** when pressing **PLAY** or **Skip & Play** after that.
+- **Skip & Play** starts the game while the shaders keep building in the background.
+
 ## 0.5.0 (pre-release), 2026-12-19
 
 ### Faster
