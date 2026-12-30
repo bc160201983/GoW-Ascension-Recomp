@@ -45,6 +45,35 @@ file(GLOB_RECURSE HLE_SOURCES
 # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
 list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
 
+# Windows live renderer uses SDK headers and loads vulkan-1.dll at runtime.
+option(PS3RECOMP_RSX_WIN_VULKAN "Build Windows live Vulkan renderer support" OFF)
+list(FILTER HLE_SOURCES EXCLUDE REGEX "/libs/video/rsx_vk_[^/]*[.]c$")
+if(PS3RECOMP_RSX_WIN_VULKAN)
+    if(NOT WIN32)
+        message(FATAL_ERROR "PS3RECOMP_RSX_WIN_VULKAN requires Windows")
+    endif()
+    find_path(PS3RECOMP_WIN_VULKAN_INCLUDE_DIR vulkan/vulkan.h
+        HINTS "$ENV{VULKAN_SDK}/Include" REQUIRED)
+    list(APPEND HLE_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_device.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_memory.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_bind.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_cmd.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_cmd_test.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_core.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_list.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_list_test.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_res.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_shader.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_shader_test.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_dx_test.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_pipeline.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_pipeline_test.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_shader.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_swapchain.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_live.c")
+endif()
+
 # The Vulkan RSX backend is opt-in while it grows (stage V0: clear + present).
 # It loads libvulkan at run time, so building needs only the Vulkan headers --
 # no target-architecture libvulkan, which keeps cross-compiling simple.
@@ -75,6 +104,10 @@ endif()
 # to a stub wherever the shader tools are absent, so it is part of the
 # library everywhere. See the "Guest shaders on Metal" section below.
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp")
+# NVIDIA Streamline (DLSS SR / DLSS-G / Reflex / PCL) C++ bridge.
+# Loads sl.interposer.dll dynamically at runtime on Windows; compiles to no-op
+# stubs on non-Windows hosts so C callers link everywhere.
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dlss_sl.cpp")
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
 file(GLOB AT3_SOURCES "third_party/at3_standalone/*.cpp")
@@ -128,6 +161,12 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
+
+if(PS3RECOMP_RSX_WIN_VULKAN)
+    target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_WIN_VULKAN_INCLUDE_DIR}")
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_RSX_WIN_VULKAN=1)
+    message(STATUS "  Windows Vulkan: rsx_vk_*.c enabled (runtime loader)")
+endif()
 
 # Platform-specific link libraries
 if(WIN32)
@@ -343,9 +382,12 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     # hottest SPU op in lifted audio code. Probed rather than assumed: recent
     # Apple clang rejects the flag outright for arm64 ("unsupported option
     # '-msse4.1'"), which stops the whole runtime from building there.
+    option(PS3RECOMP_RUNTIME_AVX2 "Build ps3recomp_runtime with AVX2 + movbe (for AVX2-only builds)" OFF)
     include(CheckCCompilerFlag)
     check_c_compiler_flag(-msse4.1 PS3RECOMP_HAS_MSSE41)
-    if(PS3RECOMP_HAS_MSSE41)
+    if(PS3RECOMP_RUNTIME_AVX2 AND MSVC)
+        target_compile_options(ps3recomp_runtime PRIVATE /arch:AVX2 /clang:-mmovbe)
+    elseif(PS3RECOMP_HAS_MSSE41)
         target_compile_options(ps3recomp_runtime PRIVATE -msse4.1)
     endif()
     # The SPU float fast path (spu_helpers.h) runs with MXCSR rounding toward

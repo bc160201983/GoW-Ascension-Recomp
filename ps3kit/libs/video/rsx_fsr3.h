@@ -55,7 +55,8 @@ static struct {
     ID3D12CommandAllocator* alloc[FSR3_LISTS]; ID3D12GraphicsCommandList* list;
     ID3D12Fence* fence; HANDLE ev; unsigned long long fv[FSR3_LISTS], fnext; unsigned ai;
     ID3D12Resource* depth; ID3D12Resource* mv;     /* R32_FLOAT (inverted: 0 = far), R16G16_FLOAT pixels */
-    unsigned w, h;                                 /* display = render size (af-0) */
+    unsigned w, h;                                 /* display / output size (upout & swapchain) */
+    unsigned mv_w, mv_h;                           /* depth/mv size (0 -> w, h; DLSS uses render rw, rh for MVLowRes) */
     unsigned long long frame_id, last_us, win_us;
     int was_enabled;
     unsigned win_game, win_gen, win_off, fails;
@@ -85,6 +86,7 @@ static struct {
     unsigned win_vel_draws, win_vel_skip;
     unsigned win_vel_noreuse;      /* af-final: velocity draws kept off LD_DRAW_REUSE's fast path (so they get their twin) */
     unsigned obj_seen, novel_scene; /* af-final guard: any velocity draw yet; scene frames in a row without one */
+    int rest;                      /* native AA waits for the first moving object (title screens have none): SMAA until then */
     /* the floor: FSR3_FG_FLOOR (default 25; 0 none) game frames a second over 1.5 s, twice in a row, turns generation
      * off (passthrough) until the rate is 2 over it again (Ascension-R's rule: avoid generating from a low base) */
     float floor_fps; int below; unsigned long long fl_us; unsigned fl_n, fl_low; unsigned win_floor;
@@ -115,6 +117,15 @@ static struct {
     ID3D12Resource* ui_res; unsigned long long ui_stamp; int ui_reg, ui_fail;
 } s_fsr3;
 #define FSR3_VEL_NONE 30000.0f
+
+/* Forward hooks into rsx_dlss.h (included right after rsx_fsr3.h in rsx_live_draw.c). */
+static int  dlss_sr_active(void);
+static int  dlss_fg_active(void);
+static void dlss_jitter_set(void);
+static int  dlss_sr_upscale(ID3D12GraphicsCommandList* l, ID3D12Resource* src, unsigned sw, unsigned sh);
+static void dlss_before_present(int game);
+static void dlss_on_frame_held(void);
+static void dlss_on_frame_end(void);
 
 static unsigned long long fsr3_now_us(void)
 {
@@ -471,7 +482,8 @@ static int fsr3_raw(unsigned w, unsigned h)
     dev->lpVtbl->CreateUnorderedAccessView(dev, s_fsr3.mv, NULL, &uv, h0);
     uv.Format = DXGI_FORMAT_R32_FLOAT; h0.ptr += step;
     dev->lpVtbl->CreateUnorderedAccessView(dev, s_fsr3.depth, NULL, &uv, h0);
-    printf("[fsr3] scene depth %ux%u -> depth and camera motion at %ux%u\n", w, h, s_fsr3.w, s_fsr3.h);
+    printf("[fsr3] scene depth %ux%u -> depth and camera motion at %ux%u\n", w, h,
+           s_fsr3.mv_w ? s_fsr3.mv_w : s_fsr3.w, s_fsr3.mv_h ? s_fsr3.mv_h : s_fsr3.h);
     return 1;
 }
 
@@ -524,8 +536,10 @@ static void fsr3_cam_motion(ID3D12GraphicsCommandList* l)
     if (!fsr3_inv4(s_fsr3.m, inv)) { for (int i = 0; i < 16; i++) inv[i] = (i % 5) ? 0.0 : 1.0; }
     const double* pv = s_fsr3.have_prev ? s_fsr3.mprev : s_fsr3.m;
     for (int i = 0; i < 16; i++) { k[i] = (float)inv[i]; k[16 + i] = (float)pv[i]; }
-    /* output (swap chain) pixels per guest viewport pixel */
-    const float ox = s_fsr3.hx * (float)s_fsr3.w / (float)s_fsr3.dw, oy = s_fsr3.hy * (float)s_fsr3.h / (float)s_fsr3.dh;
+    /* MV-texture pixels per guest viewport pixel (mv_w x mv_h when set for DLSS MVLowRes, else w x h) */
+    const unsigned mw = s_fsr3.mv_w ? s_fsr3.mv_w : s_fsr3.w;
+    const unsigned mh = s_fsr3.mv_h ? s_fsr3.mv_h : s_fsr3.h;
+    const float ox = s_fsr3.hx * (float)mw / (float)s_fsr3.dw, oy = s_fsr3.hy * (float)mh / (float)s_fsr3.dh;
     k[32] = s_fsr3.s[0]; k[33] = s_fsr3.s[1]; k[34] = s_fsr3.s[2] != 0 ? s_fsr3.s[2] : 1.0f; k[35] = ox;
     k[36] = s_fsr3.t[0]; k[37] = s_fsr3.t[1]; k[38] = s_fsr3.t[2]; k[39] = oy;
     D3D12_RESOURCE_BARRIER b[2]; memset(b, 0, sizeof b);
@@ -551,7 +565,7 @@ static void fsr3_cam_motion(ID3D12GraphicsCommandList* l)
     if (s_fsr3.vel) l->lpVtbl->ResourceBarrier(l, 1, &vb);
     D3D12_GPU_DESCRIPTOR_HANDLE g0; s_fsr3.heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_fsr3.heap, &g0);
     l->lpVtbl->SetComputeRootDescriptorTable(l, 1, g0);
-    l->lpVtbl->Dispatch(l, (s_fsr3.w + 7) / 8, (s_fsr3.h + 7) / 8, 1);
+    l->lpVtbl->Dispatch(l, (mw + 7) / 8, (mh + 7) / 8, 1);
     vb.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     vb.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     if (s_fsr3.vel) l->lpVtbl->ResourceBarrier(l, 1, &vb);
@@ -742,6 +756,7 @@ static int fsr3_fg_decide(int game)
  * Present (internal double buffering) and composes it onto the real and the generated frame. 0 when refused. */
 static int fsr3_fg_ui(ID3D12Resource* res)
 {
+    if (dlss_fg_active()) return 1;
     if (!s_fsr3.on || s_fsr3.ui_fail) return res == NULL;
     if (!res && !s_fsr3.ui_reg) return 1;   /* nothing registered: nothing to take away */
     struct ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 u; memset(&u, 0, sizeof u);
@@ -764,6 +779,7 @@ static int fsr3_fg_ui(ID3D12Resource* res)
 }
 static void fsr3_fg_before_present(int game)
 {
+    if (dlss_sr_active() || dlss_fg_active()) { dlss_before_present(game); return; }
     if (!s_fsr3.on) {   /* upscaling alone: the frame's bookkeeping only */
         if (s_fsr3.scale_on) { s_fsr3.frame_id++; fsr3_frame_end(); }
         return;
@@ -848,24 +864,29 @@ static void fsr3_fg_before_present(int game)
 /* The frame's end (after its present): its camera becomes the previous one; the next frame looks for its own. */
 static void fsr3_frame_end(void)
 {
+    if (dlss_sr_active() || dlss_fg_active()) dlss_on_frame_end();
     if (s_fsr3.cam_on) {
         if (s_fsr3.have) { memcpy(s_fsr3.mprev, s_fsr3.m, sizeof s_fsr3.m); s_fsr3.have_prev = 1; }
         else s_fsr3.have_prev = 0;
         /* af-final guard: native AA / upscaling need the objects' motion. If no scene frame ever had a velocity draw
-         * (motion blur really off, or the title changed), go back to SMAA after ~4 s of scene frames and say why. */
-        if (s_fsr3.scale_on && s_fsr3.have && !s_fsr3.obj_seen) {
-            if (s_fsr3.vel_have) s_fsr3.obj_seen = 1;
-            else if (++s_fsr3.novel_scene >= 240u && !fsr3_env_on("FSR3_SCALE_FORCE")) {
-                s_fsr3.scale_on = 0;
-                printf("[fsr3] native AA / upscaling off: 240 scene frames without one velocity draw (is motion blur "
-                       "disabled?); back to SMAA\n");
+         * (motion blur really off, or the title changed), go back to SMAA after 240 scene frames and say why. The first
+         * velocity draw brings it back: the title screen has none, and it was over in a second at unlocked rates. */
+        if (s_fsr3.scale_on && !dlss_sr_active() && s_fsr3.have && !s_fsr3.obj_seen) {
+            if (s_fsr3.vel_have) {
+                s_fsr3.obj_seen = 1;
+                if (s_fsr3.rest) { s_fsr3.rest = 0; printf("[fsr3] native AA on again: moving objects found\n"); fflush(stdout); }
+            }
+            else if (!s_fsr3.rest && ++s_fsr3.novel_scene >= 240u && !fsr3_env_on("FSR3_SCALE_FORCE")) {
+                s_fsr3.rest = 1;
+                printf("[fsr3] native AA / upscaling rests: 240 scene frames without one velocity draw (title screen, or is "
+                       "motion blur disabled?); SMAA until there is one\n");
                 fflush(stdout);
             }
         }
         s_fsr3.have = 0;
     }
     s_fsr3.vel_have = 0;
-    if (s_fsr3.scale_on && !s_fsr3.on) {
+    if (s_fsr3.scale_on && !s_fsr3.on && !dlss_sr_active()) {
         const unsigned long long now = fsr3_now_us();
         if (!s_fsr3.win_us) s_fsr3.win_us = now;
         else if (now - s_fsr3.win_us >= 10000000ull) {
@@ -882,6 +903,7 @@ static void fsr3_frame_end(void)
 static void fsr3_frame_held(void)
 {
     if (!(s_fsr3.on || s_fsr3.scale_on)) return;
+    if (dlss_sr_active() || dlss_fg_active()) dlss_on_frame_held();
     s_fsr3.frame_id++;
     s_fsr3.have = 0;
     s_fsr3.was_enabled = 0;
@@ -891,6 +913,7 @@ static void fsr3_frame_held(void)
 /* ---- af-7: upscaling --------------------------------------------------------------------------------------------- */
 static void fsr3_jitter_set(void)
 {
+    if (dlss_sr_active()) { dlss_jitter_set(); return; }
     if (s_fsr3.phases <= 0) { s_fsr3.jx = s_fsr3.jy = 0; return; }
     struct ffxQueryDescUpscaleGetJitterOffset q; memset(&q, 0, sizeof q);
     q.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
@@ -968,6 +991,7 @@ static void fsr3_jitter_for_draw(int prepass, float* ox, float* oy)
         fsr3_jitter_set();
     }
     *ox = s_fsr3.jx; *oy = s_fsr3.jy;
+    if (s_fsr3.rest) *ox = *oy = 0.0f;   /* nothing smooths a shaken picture then */
 }
 
 static uint32_t fsr3_ffx_format(DXGI_FORMAT f)
@@ -987,7 +1011,8 @@ static uint32_t fsr3_ffx_format(DXGI_FORMAT f)
  * upout (left in PIXEL_SHADER_RESOURCE; the caller puts it back). 0: not this frame (the old path). */
 static int fsr3_upscale(ID3D12GraphicsCommandList* l, ID3D12Resource* src, unsigned sw, unsigned sh)
 {
-    if (!s_fsr3.scale_on || !s_fsr3.have || !s_fsr3.rawdepth || !s_fsr3.pso) { s_fsr3.win_up_skip++; s_fsr3.up_prev_ok = 0; return 0; }
+    if (dlss_sr_active()) return dlss_sr_upscale(l, src, sw, sh);
+    if (!s_fsr3.scale_on || s_fsr3.rest || !s_fsr3.have || !s_fsr3.rawdepth || !s_fsr3.pso) { s_fsr3.win_up_skip++; s_fsr3.up_prev_ok = 0; return 0; }
     if (sw != s_fsr3.dw || sh != s_fsr3.dh || sw > s_fsr3.w || sh > s_fsr3.h) { s_fsr3.win_up_skip++; s_fsr3.up_prev_ok = 0; return 0; }
     D3D12_RESOURCE_DESC d; src->lpVtbl->GetDesc(src, &d);
     const uint32_t fmt = fsr3_ffx_format(d.Format);
@@ -1047,9 +1072,10 @@ static int fsr3_upscale(ID3D12GraphicsCommandList* l, ID3D12Resource* src, unsig
  * the next switch-on (and for frame generation). */
 static void fsr3_scale_shutdown(void)
 {
+    if (dlss_sr_active()) return;
     s_fsr3.scale_on = 0;
     if (s_fsr3.upout) {
-        s_fsr3.Destroy(&s_fsr3.up_ctx, NULL);
+        if (s_fsr3.up_ctx && s_fsr3.Destroy) s_fsr3.Destroy(&s_fsr3.up_ctx, NULL);   /* none when DLSS made this picture */
         s_fsr3.up_ctx = NULL;
         s_fsr3.upout->lpVtbl->Release(s_fsr3.upout); s_fsr3.upout = NULL;
     }

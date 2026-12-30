@@ -348,7 +348,7 @@ static p1_tct_t* p1_tct_find(u32 loc, u32 off, u32 span)
 
 /* A's vertex-program input masks (ld_current_vertex_layout's answer from A's vp[], its own memo). */
 #define P1_VPM_N 1024u
-typedef struct { u32 start, instrs, ok, cap; u8* bytes; rsx_vertex_layout_plan plan; } p1_vpm_t;
+typedef struct { u32 start, instrs, ok, cap; u8* bytes; rsx_vertex_layout_plan plan; int vel; } p1_vpm_t;
 static p1_vpm_t s_p1_vpm[P1_VPM_N];
 
 static struct {
@@ -968,7 +968,7 @@ static void p1_gpd_create(void)
     D3D12_RANGE none; none.Begin = 0; none.End = 0;   /* the CPU reads nothing back */
     if (!r) {
         r = g.dev && g.fence && s_p1_gpd.ev ?
-            gp_buffer(D3D12_HEAP_TYPE_UPLOAD, s_p1_gpd.cap + P1_GPD_SLACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ) : NULL;
+            gp_buffer(D3D12_HEAP_TYPE_UPLOAD, s_p1_gpd.cap + P1_GPD_SLACK + ld_vk_ring_room(), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ) : NULL;
         if (!r || FAILED(r->lpVtbl->Map(r, 0, &none, &m)) || !m) {
             if (r) r->lpVtbl->Release(r);
             fprintf(stderr, "[p1gpd] off: no %d MB upload ring (pulled images go through the record)%c", s_p1_gpd.mb, 10);
@@ -1717,6 +1717,7 @@ static int p1_a_nowrite(const rsx_dispatch* r)   /* sink_end_impl's LD_SKIP_NOWR
 static void p1_a_layout(p1_vpm_t* tab, const rsx_dispatch* r, rsx_vertex_layout_plan* out)
 {
     memset(out, 0, sizeof *out);
+    t_ld_vel = 1;
     const u32 start = rsx_dsp_vp_start(r);
     if (start >= RSX_DSP_VP_INSTR) { rsx_vertex_layout_plan_init(out, 0xFFFFu); return; }
     const u8* vp_uc = (const u8*)(r->vp + start * 4);
@@ -1729,7 +1730,7 @@ static void p1_a_layout(p1_vpm_t* tab, const rsx_dispatch* r, rsx_vertex_layout_
     u32 h = (start * 31u + instrs) * 0x9E3779B1u ^ w0 ^ (w1 * 0x85EBCA6Bu) ^ (w2 * 0xC2B2AE35u);
     h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
     p1_vpm_t* e = &tab[h & (P1_VPM_N - 1u)];
-    if (e->ok && e->instrs == instrs && e->start == start && memcmp(e->bytes, vp_uc, bytes) == 0) { *out = e->plan; return; }
+    if (e->ok && e->instrs == instrs && e->start == start && memcmp(e->bytes, vp_uc, bytes) == 0) { *out = e->plan; t_ld_vel = e->vel; return; }
     ld_vp_input_mask(vp_uc, instrs, &mask);
     rsx_vertex_layout_plan_init(out, mask & 0xFFFFu);
     if (bytes > e->cap) {
@@ -1739,6 +1740,7 @@ static void p1_a_layout(p1_vpm_t* tab, const rsx_dispatch* r, rsx_vertex_layout_
     }
     memcpy(e->bytes, vp_uc, bytes);
     e->start = start; e->instrs = instrs; e->plan = *out; e->ok = 1;
+    e->vel = t_ld_vel = ld_vel_program(vp_uc, instrs);
 }
 /* The fragment program: unchanged bytes in A's slot (compared every draw), or new ones to send. */
 static const u8* p1_a_fp(const rsx_dispatch* r, p1_draw* d)
@@ -3302,6 +3304,8 @@ static void p1_r_drawrec(const p1_draw* d)
         __atomic_store_n(&s_p1_gpd.r_done, e1 > e2 ? e1 : e2, __ATOMIC_RELEASE);
     }
 }
+/* EDGE_TWIN counts reports on the recorder: the words ld_oc_method reads go through rsx_live_draw_method. */
+static inline int p1_r_oc_word(u32 mm) { const u32 c = mm & 0x1FFCu; return c == 0x17C8u || c == 0x17CCu || c == 0x1800u; }
 /* One record from the ring (both loops). */
 static void p1_r_record(const p1_hdr* h)
 {
@@ -3312,14 +3316,16 @@ static void p1_r_record(const p1_hdr* h)
         const u32* w = (const u32*)((const u8*)h + P1_MB_HEAD);
         const int movie = g_ld_movie_mode != 0;
         if (__builtin_expect(s_dsp_batch < 0, 0)) ld_dsp_batch_init();
-        if (s_dsp_batch > 0 && !g_w2_fifo_verify && ld_dsp_batch_gates() && s_oc.on == 0) {
+        if (s_dsp_batch > 0 && !g_w2_fifo_verify && ld_dsp_batch_gates() && (s_oc.on == 0 || s_oc.tw_only)) {
+            const int oc = s_oc.on > 0;
             const int fbuf = g_w2_fifo_act != 0;
             for (u32 i = 0; i < mb->n; ) {
                 const u32 mm = w[2 * i], aa = w[2 * i + 1];
                 if (mm & 0x80000000u) {
                     const u32 cls = (mm >> 28) & 7u, type = (mm >> 26) & 3u, method = mm & 0xFFFFu;
                     const u32* data = w + 2 * i + 2;
-                    if (cls && fbuf && aa <= 64u && w2_fifo_run(cls, type, method, aa, data)) {
+                    if (oc && ld_oc_range_hit(type, method, aa)) p1_r_packet(mm, aa, data);
+                    else if (cls && fbuf && aa <= 64u && w2_fifo_run(cls, type, method, aa, data)) {
                         g_w2_fifo_pk[cls]++; g_w2_fifo_words[cls] += aa;
                     } else {
                         if (cls) s_p1_n[P1S_PKFB]++;
@@ -3331,9 +3337,16 @@ static void p1_r_record(const p1_hdr* h)
                     if (!g.ready) break;
                     continue;
                 }
+                u32 np = mb->n - i;
+                if (oc) {
+                    if (p1_r_oc_word(mm)) { rsx_live_draw_method(mm, aa); i++; if (!g.ready) break; continue; }
+                    u32 k = 1;
+                    while (k < np && !(w[2 * (i + k)] & 0x80000000u) && !p1_r_oc_word(w[2 * (i + k)])) k++;
+                    np = k;
+                }
                 const u32 done = __builtin_expect(s_dsp_batch_v, 0)
-                    ? ld_dsp_batch_verify_pairs(w + 2 * i, mb->n - i)
-                    : rsx_dispatch_w2_pairs(&g.rsx, w + 2 * i, mb->n - i, &g.ready);
+                    ? ld_dsp_batch_verify_pairs(w + 2 * i, np)
+                    : rsx_dispatch_w2_pairs(&g.rsx, w + 2 * i, np, &g.ready);
                 s_dspb_pairs += done; s_dspb_words += done;
                 i += done;
                 if (!g.ready) break;
@@ -3368,6 +3381,7 @@ static void p1_r_record(const p1_hdr* h)
     case P1_OP_NOTE_RESOLVE: if (!s_p1_rc.resolve_ok) rsx_live_draw_note_resolve(a[0], a[1], a[2], a[3]); break;
     case P1_OP_FLUSH: rsx_live_draw_flush(); break;
     case P1_OP_SNAP: p1_r_snap((const u8*)h); break;   /* p1k2 */
+    case P1_OP_TWIN: s_oc.tw_tag = a[0]; break;   /* EDGE_TWIN */
     default: break;   /* PAD */
     }
 }
@@ -3405,6 +3419,7 @@ static void p1_r_after(u64 rd)
 static void p1_r_take(p1_rec_t* me)
 {
     p1_tl_move(me->id);
+    if (s_oc.tw_only) s_oc.tid = me->tid;   /* EDGE_TWIN: the queries' thread */
     if (s_dq.producer != me->tid) { s_dq.producer = me->tid; s_p1_n[P1S_PROD_HAND]++; }
 }
 /* p1k2: chunk recorder r: chunks r, r + K, r + 2K, ... in order; each once the baton reaches it. */

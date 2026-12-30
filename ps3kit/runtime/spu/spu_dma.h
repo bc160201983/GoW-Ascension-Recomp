@@ -223,7 +223,14 @@ static inline int spu_dma_lines_reserved(uint32_t a0, uint32_t a1)
     const unsigned m0 = (0xFFu << (l0 & 7u)) & 0xFFu, m1 = 0xFFu >> (7u - (l1 & 7u));
     if (b0 == b1) return (g_spu_coh_bitmap[b0] & m0 & m1) != 0;
     if (g_spu_coh_bitmap[b0] & m0) return 1;
-    for (uint32_t b = b0 + 1; b < b1; b++) if (g_spu_coh_bitmap[b]) return 1;
+    uint32_t b = b0 + 1u;
+    while (b + 8u <= b1) {
+        uint64_t w;
+        memcpy(&w, g_spu_coh_bitmap + b, 8);
+        if (w) return 1;
+        b += 8u;
+    }
+    for (; b < b1; b++) if (g_spu_coh_bitmap[b]) return 1;
     return (g_spu_coh_bitmap[b1] & m1) != 0;
 }
 static inline void spu_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)

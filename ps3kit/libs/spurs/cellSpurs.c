@@ -628,6 +628,11 @@ volatile uint32_t g_spurs_wid_block;
  * other workloads or sleeps instead of re-entering wid 13 to find nothing. All zero (nobody sets it) = no change. */
 volatile uint32_t g_spurs_lane_wid_block[CELL_SPURS_MAX_SPU];
 volatile long long g_spurs_lane_block_skips;   /* admissions / poll picks skipped for a lane block (statistics) */
+/* Per-(lane, wid) timed backoff (NEXEC_THR_BACKOFF_US, default OFF = g_spurs_lane_thr_active == 0):
+ * stops throttled EDGE lanes (E1 ring-low) from re-admitting 100k+/s before the walker drains the ring. */
+volatile uint64_t g_spurs_lane_thr_due[CELL_SPURS_MAX_SPU][SPURS_MAX_WID];
+volatile uint32_t g_spurs_lane_thr_active;
+extern unsigned long long ps3_qpc_us(void);
 volatile long long g_spurs_wid_cycles[32];   /* nexec: thread CPU cycles of each wid's PM runs */
 void (*g_spurs_wkl_added_hook)(uint32_t spurs_ea, uint32_t wid, uint64_t data, const char* cls, const char* inst);
 void (*volatile g_spurs_ready_hook)(uint32_t spurs_ea, uint32_t wid);
@@ -1057,27 +1062,41 @@ static void spurs_cpu_wait_print(void)
            cw_ab_off() ? " (CPU_WAIT_AB: off side now)" : "");
 }
 
+static u32 spurs_ext_mask(void)
+{
+    static u32 m = 0; static int init = 0;
+    if (!init) {
+        const char* e = getenv("SPURS_EXT_MASK");
+        m = (e && *e) ? (u32)strtoul(e, NULL, 0) : 0xFFFFFFFFu;
+        if (e && *e) fprintf(stderr, "[spurs] SPURS_EXT_MASK=0x%08X (GET_REPORT wakeup mask)\n", m);
+        init = 1;
+    }
+    return m;
+}
 void spurs_external_event(void)
 {
     /* cpu (PARK / EVWAIT on): only a back-off this report clears is news for a waiting kernel (a workload not
      * backed off is admitted by any pass), so the kick -- and the store to a byte already 0 -- is skipped otherwise. */
     const int kp = (spurs_kpark_mode() && !cw_ab_off()) || s_zp_any;   /* zeroemu pool: kick only when cleared */
+    const u32 emask = spurs_ext_mask();
     for (int i = 0; i < MAX_SPURS_INST; i++) {
         struct SpursInst* si = &s_inst[i];
         if (!__atomic_load_n(&si->ea, __ATOMIC_ACQUIRE)) continue;
         int cleared = 0;
-        for (u32 w = 0; w < SPURS_MAX_WID; w++)
+        for (u32 w = 0; w < SPURS_MAX_WID; w++) {
+            if (!(emask & (1u << w))) continue;
             if (!kp) __atomic_store_n(&si->idle[w], (u8)0, __ATOMIC_RELAXED);
             else if (__atomic_load_n(&si->idle[w], __ATOMIC_RELAXED)) {
                 __atomic_store_n(&si->idle[w], (u8)0, __ATOMIC_RELAXED);
                 cleared = 1;
             }
+        }
         /* Only a sleeping kernel needs the wake. A spinning one sees the
          * cleared back-off on its next pass, and the workers sleeping on the
          * same condition variable wait for an admission, not for this: waking
          * all six on each of ~800 GPU reports a frame only had them queue on
          * the instance lock and go back to sleep. */
-        if (!spurs_kernel_spin()) WakeAllConditionVariable(&si->wake);
+        if (!spurs_kernel_spin() && (emask == 0xFFFFFFFFu || cleared)) WakeAllConditionVariable(&si->wake);
         if (cleared) spurs_kernel_kick(si);   /* cpu: a parked or event-waiting kernel (SPURS_KERNEL_PARK / _EVWAIT) */
     }
 }
@@ -1098,6 +1117,13 @@ void spurs_lane_wid_block(uint32_t spu, uint32_t wid, int on)
     }
 }
 long long spurs_lane_block_skips(void) { return __atomic_load_n(&g_spurs_lane_block_skips, __ATOMIC_RELAXED); }
+void spurs_lane_wid_backoff(uint32_t spu, uint32_t wid, uint64_t due_us)
+{
+    if (spu >= CELL_SPURS_MAX_SPU || wid >= SPURS_MAX_WID) return;
+    __atomic_store_n(&g_spurs_lane_thr_due[spu][wid], due_us, __ATOMIC_RELEASE);
+    if (due_us && !__atomic_load_n(&g_spurs_lane_thr_active, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_spurs_lane_thr_active, 1u, __ATOMIC_RELEASE);
+}
 /* fps240 SPU edgehelp (2026-12-05, comb-f240 nexec.c NCV_HELP_LEAVE=1): several workloads of one lane at once (the three
  * EDGE wids 15-17 while a helper thread holds that lane's EDGE identity), one wake for the clear. Same rules as above. */
 void spurs_lane_wid_block_mask(uint32_t spu, uint32_t mask, int on)
@@ -2988,6 +3014,10 @@ u32 spurs_poll_select(u32 ea, u32 cur, u32 spu)
         const u32 p = gb_g6_prio(w, wkl_prio(ea, w, spu), si->active[3], w == cur, 1);
         if (!p) continue;
         if (__builtin_expect(g_spurs_lane_wid_block[spu] != 0, 0) && (g_spurs_lane_wid_block[spu] & (1u << w))) continue;   /* fps240 lend2: not on this lane now (cur too) */
+        if (__builtin_expect(g_spurs_lane_thr_active != 0, 0) && w != cur) {
+            const uint64_t td = __atomic_load_n(&g_spurs_lane_thr_due[spu][w], __ATOMIC_RELAXED);
+            if (td && ps3_qpc_us() < td) continue;
+        }
         if (w != cur && (g_spurs_wid_block & (1u << w))) continue;   /* nexec */
         const u32 ready = wkl_ready(ea, w);
         const int sig = wkl_signalled(ea, w);
@@ -3091,6 +3121,14 @@ static int spurs_admit(struct SpursInst* si, u32 sn, u32 ea, u32 enabled,
         if (__builtin_expect(g_spurs_lane_wid_block[sn & 7u] != 0, 0) && (g_spurs_lane_wid_block[sn & 7u] & (1u << wid))) {   /* fps240 lend2 */
             __atomic_add_fetch(&g_spurs_lane_block_skips, 1, __ATOMIC_RELAXED);
             continue;
+        }
+        if (__builtin_expect(g_spurs_lane_thr_active != 0, 0)) {
+            const uint64_t td = __atomic_load_n(&g_spurs_lane_thr_due[sn & 7u][wid], __ATOMIC_RELAXED);
+            if (td) {
+                const uint64_t now_us = pass_us ? pass_us : ps3_qpc_us();
+                if (now_us < td) continue;
+                __atomic_store_n(&g_spurs_lane_thr_due[sn & 7u][wid], 0, __ATOMIC_RELAXED);
+            }
         }
         u32 wprio = wkl_prio(ea, wid, sn);
         /* SPURS_NSPUS: a lane past the title's count has no priority of its
@@ -4757,13 +4795,42 @@ s32 cellSpursGetWorkloadInfo(u64 spurs_ea, u32 wid, u64 info_ea)
      * bytes (endian-neutral); multi-byte fields go through vm_write* (BE). */
     const SpursWorkload* w = &s_workloads[wid];
     u32 base = (u32)info_ea;
-    for (u32 o = 0; o < 0x30; o += 4) vm_write32(base + o, 0);   /* header clean */
+    static int s_gwi_fast = -1;
+    if (__builtin_expect(s_gwi_fast < 0, 0)) {
+        const char* ef = getenv("HLE_FAST");
+        s_gwi_fast = (ef && ef[0] == '1') ? 1 : 0;
+    }
+    if (s_gwi_fast) {
+        u8* dst = vm_base + base;
+        memset(dst, 0, 0x30);
+        const u64 be_data = __builtin_bswap64(w->data);
+        const u32 be_pm   = __builtin_bswap32((u32)(uintptr_t)w->pm);
+        const u32 be_sz   = __builtin_bswap32(w->sizePm);
+        memcpy(dst + 0x00, &be_data, 8);
+        for (int b = 0; b < 8 && b < CELL_SPURS_MAX_SPU; b++)
+            dst[0x08 + b] = w->priority[b];
+        memcpy(dst + 0x10, &be_pm, 4);
+        memcpy(dst + 0x14, &be_sz, 4);
+        /* Preserve exact SPU coherency notification if any line in [base, base+0x2F] is reserved. */
+        extern int g_spu_coh_armed;
+        extern unsigned char g_spu_coh_bitmap[];
+        if (g_spu_coh_armed) {
+            const u32 l0 = base >> 7, l1 = (base + 0x2Fu) >> 7;
+            if ((g_spu_coh_bitmap[l0 >> 3] & (1u << (l0 & 7u))) ||
+                (l1 != l0 && (g_spu_coh_bitmap[l1 >> 3] & (1u << (l1 & 7u))))) {
+                spu_coh_notify_write(l0 << 7);
+                if (l1 != l0) spu_coh_notify_write(l1 << 7);
+            }
+        }
+    } else {
+        for (u32 o = 0; o < 0x30; o += 4) vm_write32(base + o, 0);   /* header clean */
 
-    vm_write64(base + 0x00, w->data);                            /* data        */
-    for (int b = 0; b < 8 && b < CELL_SPURS_MAX_SPU; b++)
-        *(vm_base + base + 0x08 + b) = w->priority[b];           /* priority[8] */
-    vm_write32(base + 0x10, (u32)(uintptr_t)w->pm);              /* policyModule (32-bit EA) */
-    vm_write32(base + 0x14, w->sizePm);                          /* sizePolicyModule */
+        vm_write64(base + 0x00, w->data);                            /* data        */
+        for (int b = 0; b < 8 && b < CELL_SPURS_MAX_SPU; b++)
+            *(vm_base + base + 0x08 + b) = w->priority[b];           /* priority[8] */
+        vm_write32(base + 0x10, (u32)(uintptr_t)w->pm);              /* policyModule (32-bit EA) */
+        vm_write32(base + 0x14, w->sizePm);                          /* sizePolicyModule */
+    }
     /* nameClass/nameInstance (0x18/0x1C): not tracked -> left 0 by the zero above. */
 
     u32 se = (u32)spurs_ea;

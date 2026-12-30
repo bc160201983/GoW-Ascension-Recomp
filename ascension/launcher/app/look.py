@@ -10,11 +10,11 @@ import threading
 import time
 import webbrowser
 
-from .config import (ANISO_LEVELS, APP_NAME, ASPECTS, CONFIG_FILE, DISPLAY_MODES, FPS_CAPS, FPS_LIMIT, FSR_MODES, GAME_ID,
-    GAME_WINDOWS, MAC, NEWS, ON_OFF, PRESETS, PRESET_NAMES, PRESET_NOTES, PRESET_ORDER, RENDERERS, RENDER_SCALES,
+from .config import (ANISO_LEVELS, APP_NAME, ASPECTS, CONFIG_FILE, DISPLAY_MODES, DLSS_FG_MODES, DLSS_MODES, FPS_CAPS, FPS_LIMIT, FSR_MODES, GAME_ID,
+    GAME_WINDOWS, GRAPHICS_APIS, MAC, NEWS, ON_OFF, PRESETS, PRESET_NAMES, PRESET_NOTES, PRESET_ORDER, REFLEX_MODES, RENDERERS, RENDER_SCALES,
     ROOT, SCALE_FILTERS, SHARPEN_LEVELS, SHORT_LABELS, VERSION, VIBRANCE_LEVELS, VSYNC_MODES, WINDOWS, WINDOW_SIZES,
     fps_limit, fps_unlocked, save_settings)
-from .game import disc_info, disc_usrdir, missing, play_exe, prebuild_mods, save_dir
+from .game import disc_info, disc_usrdir, dlss_level, missing, play_exe, prebuild_mods, save_dir, vulkan_files, vulkan_on
 from . import fpscan
 from .i18n import tr
 from . import updater
@@ -141,6 +141,19 @@ class HeroPlay:
         self.draw()
 
     config = configure
+
+API_HINT = ('DirectX 12 is the tested choice; Vulkan is new. Try Vulkan if DirectX 12 gives trouble on your PC. '
+            'It takes effect the next time the game starts. The first start with Vulkan takes longer, because it '
+            'builds its own shaders. AMD FSR works only with DirectX 12: with Vulkan, SMAA is used instead.')
+DLSS_HINT = ('DLAA gives the cleanest edges at full resolution; DLSS draws fewer pixels for more FPS (from 1080p up). The '
+             'graphics card rebuilds the picture. Takes the place of SMAA and AMD FSR, turns motion blur on, and '
+             'needs DirectX 12 and Disable SPU MLAA (Patches page).')
+DLSS_FG_HINT = ('Shows extra frames between the real ones, with a little more input delay. Made for screens above 60 Hz: with VSync, '
+                '2x holds the game at half your refresh. Automatic adds only what your screen can show. Turns motion blur on, and needs '
+                'DirectX 12, Unlock FPS and Disable SPU MLAA (Patches page), and Hardware-accelerated GPU scheduling '
+                '(Windows display settings).')
+REFLEX_HINT = ('Less input delay. Boost also keeps the graphics card at its full clock speed. Always on with DLSS frame '
+               'generation. Works with DirectX 12, not together with AMD FSR.')
 
 
 class Look:
@@ -770,9 +783,11 @@ class Look:
         self.quality.set(level)
         self.quality_name.configure(text=(tr(PRESET_NAMES[level]) if level is not None else tr('Custom')).upper())
         res = dict(SHORT_LABELS['render_scale']).get(str(s.get('render_scale')), '')
-        smooth = 'FSR 3.1' if s.get('fsr') == 'aa' else 'SMAA' if s.get('smaa') == '1' else tr('no edge smoothing')
+        nv = 0 if vulkan_on(s, self.switches) else dlss_level(play_exe(s), self.switches)
+        dlss = dict(DLSS_MODES).get(s.get('dlss')) if nv and s.get('dlss', '0') != '0' else None
+        smooth = dlss or 'FSR 3.1' if dlss or s.get('fsr') == 'aa' else 'SMAA' if s.get('smaa') == '1' else tr('no edge smoothing')
         parts = [res, tr('{fps} FPS', fps=fps_limit(s, self.patches_now(s))), smooth]
-        if s.get('fsr') == 'fg':
+        if s.get('fsr') == 'fg' or nv >= 2 and s.get('dlss_fg', '0') != '0':
             parts.append(tr('frame generation'))
         self.quality_sub.configure(text=' · '.join(p for p in parts if p))
         for i, card in enumerate(getattr(self, 'preset_cards', [])):
@@ -963,6 +978,8 @@ class Look:
             card.grid(row=0, column=i, sticky='we', padx=(0 if i == 0 else px(12), 0))
             self.preset_cards.append(card)
         self.card(f)
+        if self.has('RSX_VULKAN') and vulkan_files(play_exe(self.s)):   # 2026-12-27: DirectX 12 (default) or Vulkan
+            self.row(f, tr('Graphics API'), self.choice(f, 'graphics_api', GRAPHICS_APIS), tr(API_HINT), badge=tr('NEW'))
         if self.has('PS3_RENDER_SCALE'):
             self.row(f, tr('Resolution'), self.choice(f, 'render_scale', RENDER_SCALES),
                      tr('Higher is sharper and heavier on the graphics card.'))
@@ -980,8 +997,10 @@ class Look:
                      tr('Smooths jagged edges on the finished picture.'),
                      badge=tr('NEW') if len(options) > 2 else None)
             if self.has('FSR3_FG'):
-                self.row(f, tr('Frame generation'), W.Toggle(self, f, gen, bg=PANEL),
+                exe = play_exe({**self.s, **{k: v.get() for k, v in self.vars.items()}})
+                self.row(f, tr('Frame generation') + (' (AMD)' if dlss_level(exe, self.switches) >= 2 else ''), W.Toggle(self, f, gen, bg=PANEL),
                          tr('Shows twice the frames. Needs a recent GPU and a CPU that holds 30+ FPS.'), badge=tr('NEW'))
+        self.nvidia_rows(f)
         if self.has('PS3_VSYNC'):
             self.row(f, tr('VSync'), self.choice(f, 'vsync', VSYNC_MODES),
                      tr('No tearing. Choose G-Sync / FreeSync if your screen has it.'))
@@ -994,6 +1013,31 @@ class Look:
         link = tk.Label(more, text=tr('All settings'), bg=W.PAGE, fg=GOLD, font=(self.semi, 10), cursor='hand2')
         link.pack(side='left', padx=(px(6), 0))
         link.bind('<Button-1>', lambda _e: self.var('graphics_view').set('all'))
+
+    def nvidia_rows(self, f):
+        """NVIDIA DLSS, its frame generation and Reflex: only what this PC's graphics card can do."""
+        level = dlss_level(play_exe({**self.s, **{k: v.get() for k, v in self.vars.items()}}), self.switches)
+        if not hasattr(self, 'dlss_bound'):   # DLSS or AMD FSR 3.1: choosing one turns the other off (also where DLSS cannot run)
+            self.dlss_bound = True
+            fsr, smaa, nv = self.var('fsr'), self.var('smaa'), (self.var('dlss'), self.var('dlss_fg'))
+
+            def dlss_chosen(v):
+                if v.get() != '0' and fsr.get() != '0':
+                    if fsr.get() == 'aa':
+                        smaa.set('1')   # frame generation alone does not smooth edges
+                    fsr.set('0')
+            fsr.trace_add('write', lambda *_: fsr.get() != '0' and [v.set('0') for v in nv if v.get() != '0'])
+            for v in nv:
+                v.trace_add('write', lambda *_a, v=v: dlss_chosen(v))
+        if not level:
+            return
+        if level == 2 and self.var('dlss_fg').get() != '0':
+            self.var('dlss_fg').set('2x')   # settings from an RTX 50 card: what this one does
+        self.row(f, 'NVIDIA DLSS', self.choice(f, 'dlss', DLSS_MODES), tr(DLSS_HINT), badge=tr('NEW'))
+        if level >= 2:
+            self.row(f, tr('DLSS frame generation'), self.choice(f, 'dlss_fg', DLSS_FG_MODES if level >= 3 else DLSS_FG_MODES[:2]),
+                     tr(DLSS_FG_HINT), badge=tr('NEW'))
+        self.row(f, 'NVIDIA Reflex', self.choice(f, 'reflex', REFLEX_MODES), tr(REFLEX_HINT), badge=tr('NEW'))
 
     def edge_and_generation(self):
         """Two plain switches over the smaa and fsr settings: edge smoothing
@@ -1014,10 +1058,14 @@ class Look:
             if busy:
                 return
             e, g = now()
-            if edge.get() != e:
-                edge.set(e)
-            if gen.get() != g:
-                gen.set(g)
+            busy.append(1)   # both switches first, then their traces (Frame generation -> Anti-aliasing ended at SMAA)
+            try:
+                if edge.get() != e:
+                    edge.set(e)
+                if gen.get() != g:
+                    gen.set(g)
+            finally:
+                busy.clear()
 
         def to_settings(*_):
             if busy:
@@ -1127,8 +1175,12 @@ class Look:
                             tr("RPCS3: RPCS3's renderer. Live draw: ps3recomp's own drawing.")))
         if live:
             self.section(f, tr('Picture'))
+            if self.has('RSX_VULKAN') and vulkan_files(play_exe(self.s)):   # 2026-12-27: DirectX 12 (default) or Vulkan
+                self.row(f, tr('Graphics API'), self.choice(f, 'graphics_api', GRAPHICS_APIS), tr(API_HINT), badge=tr('NEW'))
             for _sw, title, key, options, hint in live:
                 self.row(f, title, self.choice(f, key, options), hint)
+                if key == 'fsr':
+                    self.nvidia_rows(f)
         if self.has('LD_AO'):   # 2026-11-15: ambient occlusion, opt-in
             self.section(f, tr('Lighting'))
             self.check(f, 'ambient_occlusion', tr('Ambient occlusion'),
@@ -1159,6 +1211,7 @@ class Look:
             if not (self.has('LD_UBER') or self.has('GP_PULL')):
                 self.section(f, tr('Shaders'))
             self.shader_line = self.note(f, self.shader_status_text(), top=8)
+            self.var('graphics_api').trace_add('write', lambda *_: self.shader_line.configure(text=self.shader_status_text()))
             b = self.body(f)         # the card lays its rows out with grid: the bar gets a row of its own, hidden until a build runs
             self.shader_bar = self.ttk.Progressbar(b, style='Horizontal.TProgressbar', mode='determinate', maximum=100, value=0)
             self.shader_bar.grid(row=b.grid_size()[1], column=0, columnspan=2, sticky='we', pady=(self.px(4), self.px(4)))
@@ -1179,6 +1232,8 @@ class Look:
                                           'part of this build yet; they show up here once the game supports them.'))
 
     def shader_status_text(self):
+        if vulkan_on({**self.s, **self.gather()}, self.switches):
+            return tr('Vulkan builds its own shaders when the game starts. The prebuild below is for DirectX 12.')
         kind, val = fpscan.status(ROOT / 'scratch' / 'rsx_shader_cache_v2', {**self.s, **self.gather()}.get('game_exe', ''))
         if kind == 'warmed' and isinstance(val, dict):
             return tr('All shaders prebuilt & GPU-warmed ({vs} VS, {ps} PS).', vs=val.get('n_vs', 0), ps=val.get('n_ps', 0))
@@ -1218,6 +1273,8 @@ class Look:
                 or self.process or self.preparing):
             return
         s = {**self.s, **self.gather()}
+        if vulkan_on(s, self.switches):
+            return                   # the prebuild it offers is DirectX 12's
         exe = play_exe(s)
         usr = disc_usrdir(s)
         iso = s.get('disc_iso', '')
@@ -1411,7 +1468,7 @@ class Look:
                 self.draw_banner()
             if paths_changed:
                 self.check_shaders_startup()
-        look = tuple(values.get(k) for k in ('render_scale', 'fps_cap', 'smaa', 'fsr', 'sharpen', 'aniso'))
+        look = tuple(values.get(k) for k in ('render_scale', 'fps_cap', 'smaa', 'fsr', 'dlss', 'dlss_fg', 'graphics_api', 'sharpen', 'aniso'))
         checks = self.current == 'home' and self.ticks % 8 == 0 and not self.process
         if look != getattr(self, 'watched_look', None) or checks:
             before = getattr(self, 'last_save_text', '')

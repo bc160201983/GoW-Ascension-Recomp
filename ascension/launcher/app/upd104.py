@@ -12,12 +12,13 @@ against the known 1.04 file, and kept in the launcher's own folder.
 """
 import hashlib
 import json
+import shutil
 import struct
 import threading
 import zlib
 from pathlib import Path
 
-from .config import CONFIG_DIR
+from .config import CONFIG_DIR, SHARED_DIR
 from .i18n import tr
 
 GMX_PATH = '/SOUND/PS3_BE/MASTER_MIXER.GMX'     # inside GAME.PSARC (disc) and TPPS*.PSARC (updates)
@@ -177,6 +178,14 @@ def gmx_file(pkg_path):
 
 def _gmx_file(p):
     out, keyf = CACHE / 'MASTER_MIXER.GMX', CACHE / 'source.json'
+    if not keyf.is_file() and CACHE != SHARED_DIR / CACHE.name:
+        # taken by 0.5.1 or older, which kept it in %APPDATA% (the package itself may be gone since)
+        try:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            for f in (out, keyf):
+                shutil.copy2(SHARED_DIR / CACHE.name / f.name, f)
+        except OSError:
+            pass
     try:
         saved = json.loads(keyf.read_text(encoding='utf-8'))
         good = hashlib.sha256(out.read_bytes()).hexdigest() == GMX_104

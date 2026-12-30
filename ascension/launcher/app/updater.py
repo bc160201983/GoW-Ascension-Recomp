@@ -6,7 +6,7 @@ zip (GodOfWarAscension-<version>-update.zip: the game exe and the launcher at
 their paths in the release folder), the launcher offers it, downloads it into
 updates\\ and writes its files over the release folder. What it replaces is kept
 in updates\\backup-<old version>\\. Saves (gamedata\\), the prepared disc
-(work\\), the settings (%APPDATA%) and the bundled Python (runtime\\) are never
+(work\\), the settings (settings.json) and the bundled Python (runtime\\) are never
 written.
 
 The releases come from the public repository, so no token is needed. A token

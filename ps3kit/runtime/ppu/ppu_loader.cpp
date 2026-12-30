@@ -3379,7 +3379,15 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    { static int s_sc_hle_fast = -1, s_sc_prof_on = -1;
+      if (__builtin_expect(s_sc_hle_fast < 0, 0)) {
+          const char* ef = getenv("HLE_FAST");
+          s_sc_hle_fast = (ef && ef[0] == '1') ? 1 : 0;
+          const char* ep = getenv("PS3_PPU_PROF");
+          s_sc_prof_on = (ep && *ep && ep[0] != '0') ? 1 : 0;
+      }
+      if (!s_sc_hle_fast || s_sc_prof_on)
+          ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0))); }
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */

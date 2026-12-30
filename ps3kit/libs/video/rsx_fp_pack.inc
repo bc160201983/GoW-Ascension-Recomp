@@ -96,7 +96,7 @@ static int ld_fpk_open(void)
     fprintf(stderr, "[fpdyn-pack] opened %s (%u entries, %u chunks, %.1f MB)\n", path, n_ent, n_chk, (double)fsz.QuadPart / 1048576.0);
     return 1;
 }
-static int ld_fpk_on(void) { return ld_fpk_open(); }
+static int ld_fpk_on(void) { return !s_ld_vk && ld_fpk_open(); }   /* the pack holds DXIL */
 static const ld_fpk_ent* ld_fpk_find(u64 hash, u32 text_len)
 {
     if (s_fpk.state != 1) return NULL;

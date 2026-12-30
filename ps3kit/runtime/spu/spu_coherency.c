@@ -463,8 +463,26 @@ typedef struct spu_coh_entry {
     struct spu_coh_entry* prev;
     struct spu_coh_entry* hnext;
     unsigned didx;              /* its row in s_coh_dense (SPU_COH_DENSE) */
+#if defined(_MSC_VER)
+    DWORD owner_tid;            /* thread that inserted this entry (for zero-lock forget_range fast-out) */
+#endif
 } spu_coh_entry;
 static spu_coh_entry* s_coh_ctxs;
+#if defined(_MSC_VER)
+/* Count of live s_coh_ctxs entries inserted by THIS thread (never undercounts: cross-thread unlinks
+ * do not decrement another thread's counter, and only this thread ever registers a stack-local ctx). */
+static __declspec(thread) uint32_t t_coh_owned;
+static int spu_coh_wl_fast_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e1 = getenv("HLE_FAST");
+        const char* e2 = getenv("ST_FAST_LS");
+        on = ((e1 && e1[0] == '1') || (e2 && e2[0] == '1')) ? 1 : 0;
+    }
+    return on;
+}
+#endif
 
 /* SPU_COH_DENSE=1: notify scans a packed array of (line last reserved,
  * context) rows instead of chasing every listed context. A context's row
@@ -669,6 +687,9 @@ uint64_t spu_coh_getllar_lock(spu_context* ctx, uint32_t ea)
 static void spu_coh_unlink(spu_coh_entry* entry)
 {
     g_ll_reg_del++;   /* SPU_LL_STATS */
+#if defined(_MSC_VER)
+    if (entry->owner_tid && entry->owner_tid == GetCurrentThreadId() && t_coh_owned > 0) t_coh_owned--;
+#endif
     if (spu_coh_dense_on()) spu_coh_dense_remove(entry);   /* SPU_COH_DENSE */
     if (entry->prev) entry->prev->next = entry->next;
     else s_coh_ctxs = entry->next;
@@ -803,6 +824,19 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         if (s_n++ < 8) fprintf(stderr, "[ll] BUG: context %p registered without every stripe held\n", (void*)ctx);
     }
     entry->ctx = ctx;
+#if defined(_MSC_VER)
+    {
+        ULONG_PTR slo, shi;
+        GetCurrentThreadStackLimits(&slo, &shi);
+        const uintptr_t cp = (uintptr_t)ctx;
+        if (cp >= (uintptr_t)slo && cp < (uintptr_t)shi) {
+            entry->owner_tid = GetCurrentThreadId();
+            t_coh_owned++;
+        } else {
+            entry->owner_tid = 0;
+        }
+    }
+#endif
     entry->prev = NULL;
     entry->next = s_coh_ctxs;
     if (s_coh_ctxs) s_coh_ctxs->prev = entry;
@@ -859,6 +893,12 @@ void spu_coh_unregister(spu_context* ctx)
  * spu_coh_unregister if it keeps firing. */
 void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 {
+#if defined(_MSC_VER)
+    {
+        const uintptr_t sp = (uintptr_t)&lo;
+        if (sp >= lo && sp < hi && spu_coh_wl_fast_on() && t_coh_owned == 0) return;
+    }
+#endif
     spu_lockline_lock();
     for (spu_coh_entry* entry = s_coh_ctxs; entry;) {
         spu_coh_entry* next = entry->next;

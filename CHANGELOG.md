@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.0 (pre-release), 2026-12-30
+
+### Faster
+- **Much more of the game now runs as native PC code** instead of translated PS3 code.
+
+| Test | Before | Now |
+|---|---|---|
+| Prison rooftop, 16 cores, Multi-core boost on | 131 fps | 140 fps |
+| Heavy fight, 16 cores, Multi-core boost on | 166 fps | 191 fps |
+| Prison rooftop, 6 cores | 88 fps | 112 fps |
+| Prison rooftop, 4 cores | 74 fps | 86 fps |
+| Heavy fight, 6 cores, the version for CPUs without AVX2 | 72 fps | 109 fps |
+| Village, 4 cores, the version for CPUs without AVX2 | 53 fps | 76 fps |
+
+  How we measured: two of our test builds, before and after this work, on our 16-core PC (for 4 and 6 cores we limited the same PC), at 720p with shadows and edge smoothing off and no frame limit. In 19 of 20 such tests the frame rate went up, and in all 20 the CPU had less work per frame. 0.6.0 itself has some fixes added after that; one of them, the light fix, costs a little speed.
+
+- **AMD FSR 3.1** costs less time per frame.
+
+### New
+- **DirectX 12 or Vulkan:** Graphics page → **Graphics API**. DirectX 12 stays the default. Vulkan is experimental: on our NVIDIA test PC it was about 4 % slower, and it is not tested on AMD or Intel cards yet. AMD FSR needs DirectX 12. The first start with Vulkan prepares its shaders: about a minute on our 16-core PC, longer on smaller ones.
+- **You can move or rename the game folder.** The launcher finds your game, saves and settings again (#68). Make a desktop shortcut again after moving.
+
+### Fixes
+- **Lights flickering, and magic not tinting the screen** (#75, since 0.5.0): the port could keep showing an old colour table while the game was already using a new one. This is fixed and fits the report: in the same test fight, 0.5.1 used an old texture 43 times and 0.6.0 never did. We have not seen the flicker itself on our own PC, so please tell us if any light still flickers. Thank you for the report and the log!
+- **Kratos no longer glows** in the Sparta scene (#70).
+- **Kratos dying in the Sparta house scene:** added a guard against falling through a floor that is just being swapped. We could not reproduce this one ourselves, so please report if it still happens.
+
+### Known issues
+- Sound can still cut out during long sessions (#57, #74).
+- Voice chat is still hidden in this release.
+
 ## 0.5.1 (pre-release), 2026-12-19
 
 Fixes the launcher of 0.5.0. If you have 0.5.0, please update: the game itself is the same.

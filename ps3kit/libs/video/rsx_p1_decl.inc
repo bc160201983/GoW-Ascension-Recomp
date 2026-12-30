@@ -52,6 +52,7 @@ void rsx_live_draw_p1_kick(void);
 /* Record kinds in the ring (rsx_p1.inc). p1k2: P1_OP_SNAP = A's register snapshot at a chunk's start. */
 enum { P1_OP_PAD = 1, P1_OP_MB, P1_OP_DRAW, P1_OP_PRESENT, P1_OP_FLIPW, P1_OP_BLIT, P1_OP_RESOLVE,
        P1_OP_NOTE_RESOLVE, P1_OP_FLUSH, P1_OP_SNAP,
+       P1_OP_TWIN,       /* EDGE_TWIN: the next ZPASS report's number */
        P1_OP_DRAWREF };   /* ACUT S3: A's part of draw n; its record is in worker (n's block % K)'s ring */
 
 /* fps240 P1 step 3 (p1k2, 2026-12-05; ascension host/fps240/p1/DESIGN.md section 6 "Step 3"; switches in rsx_p1.inc).

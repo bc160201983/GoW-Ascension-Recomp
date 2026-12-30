@@ -274,8 +274,8 @@ VMX_INL float vmx_minf(float x, float y) {
 }
 VMX_FBIN(vmx_vaddfp_ref, vmx_f(x) + vmx_f(y), 1)
 VMX_FBIN(vmx_vsubfp_ref, vmx_f(x) - vmx_f(y), 1)
-VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
-VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
+VMX_FBIN(vmx_vmaxfp_ref, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
+VMX_FBIN(vmx_vminfp_ref, vmx_minf(vmx_f(x), vmx_f(y)), 0)
 
 VMX_INL void vmx_vmaddfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
@@ -356,7 +356,11 @@ VMX_INL __m128d vmx__fma_odd2(__m128d a, __m128d c, __m128d b)
     const __m128i delta = _mm_or_si128(opp, _mm_set1_epi64x(1));   /* -1 or +1 */
     return _mm_castsi128_pd(_mm_add_epi64(si, _mm_and_si128(adj, delta)));
 }
+#ifdef PS3_NO_AVX2
+static __attribute__((noinline)) __m128 vmx__fmadd4_emu(__m128 a, __m128 c, __m128 b)
+#else
 VMX_INL __m128 vmx__fmadd4_emu(__m128 a, __m128 c, __m128 b)
+#endif
 {
     const __m128d lo = vmx__fma_odd2(_mm_cvtps_pd(a), _mm_cvtps_pd(c), _mm_cvtps_pd(b));
     const __m128d hi = vmx__fma_odd2(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(c, c)),
@@ -387,10 +391,10 @@ VMX_FUN(vmx_vrefp_ref, 1.0f / f, 1, 2)
 VMX_FUN(vmx_vrsqrtefp_ref, 1.0f / sqrtf(f), 1, 2)
 VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
 VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
-VMX_FUN(vmx_vrfin, nearbyintf(f), 0, 2)      /* host default rounding: to nearest even */
-VMX_FUN(vmx_vrfiz, truncf(f), 0, 2)
-VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
-VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
+VMX_FUN(vmx_vrfin_ref, nearbyintf(f), 0, 2)      /* host default rounding: to nearest even */
+VMX_FUN(vmx_vrfiz_ref, truncf(f), 0, 2)
+VMX_FUN(vmx_vrfip_ref, ceilf(f), 1, 2)
+VMX_FUN(vmx_vrfim_ref, floorf(f), 1, 2)
 
 /* int <-> float with a 2^uimm scale */
 VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
@@ -464,6 +468,39 @@ VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
     vmx__st4(d_, vmx__flush4(vmx__vnan2_4(z, x, y), vscr)); }
 VMX_FBIN4(vmx_vaddfp, _mm_add_ps)
 VMX_FBIN4(vmx_vsubfp, _mm_sub_ps)
+/* vmaxfp/vminfp & vrfin/vrfiz/vrfip/vrfim via SSE4.1 (exhaustively verified over 2^32 floats x NJ=0/1 & special pairs: 0 diffs) */
+VMX_INL void vmx_vmaxfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    const __m128i x = vmx__ld4(a_), y = vmx__ld4(b_);
+    const __m128 fx = _mm_castsi128_ps(x), fy = _mm_castsi128_ps(y);
+    const __m128i z = _mm_castps_si128(_mm_and_ps(_mm_max_ps(fx, fy), _mm_max_ps(fy, fx)));
+    vmx__st4(d_, vmx__flush4(vmx__vnan2_4(z, x, y), vscr));
+}
+VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    const __m128i x = vmx__ld4(a_), y = vmx__ld4(b_);
+    const __m128 fx = _mm_castsi128_ps(x), fy = _mm_castsi128_ps(y);
+    const __m128i z = _mm_castps_si128(_mm_or_ps(_mm_min_ps(fx, fy), _mm_min_ps(fy, fx)));
+    vmx__st4(d_, vmx__flush4(vmx__vnan2_4(z, x, y), vscr));
+}
+VMX_INL void vmx_vrfin(VMX_D, VMX_B, uint32_t vscr) {
+    const __m128i y = vmx__ld4(b_);
+    const __m128i z = _mm_castps_si128(_mm_round_ps(_mm_castsi128_ps(y), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    vmx__st4(d_, vmx__flush4(vmx__vnan1_4(z, y), vscr));
+}
+VMX_INL void vmx_vrfiz(VMX_D, VMX_B, uint32_t vscr) {
+    const __m128i y = vmx__ld4(b_);
+    const __m128i z = _mm_castps_si128(_mm_round_ps(_mm_castsi128_ps(y), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+    vmx__st4(d_, vmx__flush4(vmx__vnan1_4(z, y), vscr));
+}
+VMX_INL void vmx_vrfip(VMX_D, VMX_B, uint32_t vscr) {
+    const __m128i y = vmx__flush4(vmx__ld4(b_), vscr);
+    const __m128i z = _mm_castps_si128(_mm_round_ps(_mm_castsi128_ps(y), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+    vmx__st4(d_, vmx__flush4(vmx__vnan1_4(z, y), vscr));
+}
+VMX_INL void vmx_vrfim(VMX_D, VMX_B, uint32_t vscr) {
+    const __m128i y = vmx__flush4(vmx__ld4(b_), vscr);
+    const __m128i z = _mm_castps_si128(_mm_round_ps(_mm_castsi128_ps(y), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+    vmx__st4(d_, vmx__flush4(vmx__vnan1_4(z, y), vscr));
+}
 VMX_INL __m128 vmx__rcp4(__m128 f) { return _mm_div_ps(_mm_set1_ps(1.0f), f); }
 VMX_INL __m128 vmx__rsqrt4(__m128 f) { return _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(f)); }
 #define VMX_FUN4(name, op) \
@@ -500,6 +537,12 @@ VMX_INL uint32_t vmx_vcmpequw(VMX_D, VMX_A, VMX_B)
 #else
 VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vaddfp_ref(d_, a_, b_, vscr); }
 VMX_INL void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vsubfp_ref(d_, a_, b_, vscr); }
+VMX_INL void vmx_vmaxfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vmaxfp_ref(d_, a_, b_, vscr); }
+VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vminfp_ref(d_, a_, b_, vscr); }
+VMX_INL void vmx_vrfin(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfin_ref(d_, b_, vscr); }
+VMX_INL void vmx_vrfiz(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfiz_ref(d_, b_, vscr); }
+VMX_INL void vmx_vrfip(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfip_ref(d_, b_, vscr); }
+VMX_INL void vmx_vrfim(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfim_ref(d_, b_, vscr); }
 VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrefp_ref(d_, b_, vscr); }
 VMX_INL void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrsqrtefp_ref(d_, b_, vscr); }
 VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { vmx_vcfsx_ref(d_, b_, uimm); }

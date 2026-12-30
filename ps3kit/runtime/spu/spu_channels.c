@@ -1072,12 +1072,28 @@ typedef struct spu_mfc_slot {
     spu_context* ctx;
     mfc_engine mfc;
     struct spu_mfc_slot* next;
+#ifdef _WIN32
+    DWORD owner_tid;            /* thread that inserted this slot (for zero-lock forget_range fast-out) */
+#endif
 } spu_mfc_slot;
 
 static spu_mfc_slot* s_mfc_slots;
 static SRWLOCK s_mfc_claim_lock = SRWLOCK_INIT;
 /* Bumped whenever a slot is freed: invalidates every thread's cache below. */
 static volatile long s_mfc_gen = 1;
+#ifdef _WIN32
+static SPU_TLS uint32_t t_mfc_owned;
+static int spu_mfc_wl_fast_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e1 = getenv("HLE_FAST");
+        const char* e2 = getenv("ST_FAST_LS");
+        on = ((e1 && e1[0] == '1') || (e2 && e2[0] == '1')) ? 1 : 0;
+    }
+    return on;
+}
+#endif
 
 /* The per-thread last hit of mfc_for, one block (one thread-pointer lookup). */
 static SPU_TLS struct { spu_context* ctx; mfc_engine* mfc; long gen; } t_mfc_last;
@@ -1130,6 +1146,19 @@ static __attribute__((noinline)) mfc_engine* mfc_for_full(spu_context* ctx)
         abort(); /* Shared fallback state would silently corrupt DMA completion. */
     }
     slot->ctx = ctx;
+#ifdef _WIN32
+    {
+        ULONG_PTR slo, shi;
+        GetCurrentThreadStackLimits(&slo, &shi);
+        const uintptr_t cp = (uintptr_t)ctx;
+        if (cp >= (uintptr_t)slo && cp < (uintptr_t)shi) {
+            slot->owner_tid = GetCurrentThreadId();
+            t_mfc_owned++;
+        } else {
+            slot->owner_tid = 0;
+        }
+    }
+#endif
     mfc_engine_init(&slot->mfc);
     slot->next = s_mfc_slots;
     s_mfc_slots = slot;
@@ -1148,6 +1177,9 @@ void spu_mfc_release(spu_context* ctx)
         if ((*link)->ctx != ctx) continue;
         spu_mfc_slot* slot = *link;
         *link = slot->next;
+#ifdef _WIN32
+        if (slot->owner_tid && slot->owner_tid == GetCurrentThreadId() && t_mfc_owned > 0) t_mfc_owned--;
+#endif
         __atomic_add_fetch(&s_mfc_gen, 1, __ATOMIC_RELEASE);
         free(slot);
         break;
@@ -1168,12 +1200,21 @@ __attribute__((constructor)) static void spu_iojrn_rt_announce(void) { g_spu_ioj
 
 void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
 {
+#ifdef _WIN32
+    {
+        const uintptr_t sp = (uintptr_t)&lo;
+        if (sp >= lo && sp < hi && spu_mfc_wl_fast_on() && t_mfc_owned == 0) return;
+    }
+#endif
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
     for (spu_mfc_slot** link = &s_mfc_slots; *link;) {
         spu_mfc_slot* slot = *link;
         uintptr_t owner = (uintptr_t)slot->ctx;
         if (owner >= lo && owner < hi) {
             *link = slot->next;
+#ifdef _WIN32
+            if (slot->owner_tid && slot->owner_tid == GetCurrentThreadId() && t_mfc_owned > 0) t_mfc_owned--;
+#endif
             __atomic_add_fetch(&s_mfc_gen, 1, __ATOMIC_RELEASE);
             free(slot);
         } else {

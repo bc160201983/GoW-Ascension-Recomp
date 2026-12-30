@@ -253,6 +253,8 @@ add_executable(${PROJECT_NAME}
     # PS3_BTN_TEXT: the rage meter's "L3"/"R3" follow the input used last
     # (tools/btntext_patch.py hooks func_00025070 into it).
     "${CMAKE_CURRENT_SOURCE_DIR}/host/ascension_btntext.cpp"
+    # Kratos falling through a floor that is being swapped (tools/levelorder_patch.py hooks the three lifted functions into it).
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/ascension_levelorder.cpp"
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}

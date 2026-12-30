@@ -339,6 +339,8 @@ extern "C" int   rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
 extern "C" void  rsx_live_draw_present(uint32_t buffer_id);
 extern "C" uint32_t rsx_live_draw_get_frames(void);
 extern "C" void  rsx_live_draw_save_pipeline_library(void);
+extern "C" int   rsx_live_draw_vulkan(void);
+extern "C" void  rsx_live_draw_shutdown(void);
 extern "C" void  spu_wtrace_init(uint32_t (*resolve)(void*));
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 extern "C" uint32_t rsx_live_draw_get_last_draws(void);
@@ -488,6 +490,19 @@ static double vblank_period_us(void)
 extern "C" volatile int g_ps3_load_turbo;
 extern "C" double ps3_load_turbo_hz(void);
 
+/* The Vulkan renderer's parts of vblank_ticker, as calls: that function's
+ * tuning (PGO) data is dropped silently when it gets a new branch. */
+static const char* live_api_name(void) { return rsx_live_draw_vulkan() ? "Vulkan" : "D3D12"; }
+static void live_vulkan_failed(void)   /* RSX_VULKAN=1: never DirectX 12 in its place */
+{
+    const char* vk = getenv("RSX_VULKAN");
+    if (!vk || *vk != '1') return;
+    fprintf(stderr, "[vulkan] RSX_VULKAN=1 but the renderer did not start: stopping (no switch to DirectX 12)\n");
+    fflush(stdout); fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+static void live_vulkan_close(void) { if (rsx_live_draw_vulkan()) rsx_live_draw_shutdown(); }
+
 static DWORD WINAPI vblank_ticker(LPVOID)
 {
     /* PS3_HOST_PIN: this thread is the RSX FIFO walker and the D3D12 submit,
@@ -518,8 +533,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
             /* Present each flip where the FIFO drain reaches it (cellGcmSys.c,
              * g_gcm_flip_present_hook; PS3_PRESENT_AT_FLIP=0 turns it off). */
             g_gcm_flip_present_hook = present_guest_frame;
-            fprintf(stderr, "[rsx] live-draw engine up (D3D12); GDI present suppressed\n");
+            fprintf(stderr, "[rsx] live-draw engine up (%s); GDI present suppressed\n",
+                    live_api_name());
         } else {
+            live_vulkan_failed();
             fprintf(stderr, "[rsx] live-draw init FAILED -- falling back to the D3D12 backend\n");
             rsx_ok = (rsx_backend_init(rsx_w, rsx_h, _title) == 0);
         }
@@ -656,6 +673,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
                  * in the background. PS3_KEEP_RUNNING_ON_CLOSE=1: the old way. */
                 if (!getenv("PS3_KEEP_RUNNING_ON_CLOSE")) {
                     fprintf(stderr, "[boot] game window closed: exiting\n");
+                    live_vulkan_close();
                     /* Compiled GPU pipelines for the next run (no compile
                      * hitches in places already visited). */
                     rsx_live_draw_save_pipeline_library();

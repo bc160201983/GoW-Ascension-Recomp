@@ -1,8 +1,9 @@
 """God of War: Ascension (PC) launcher.
 
 Settings for the recompiled game (window, video, controls, language, mods,
-...), kept in %APPDATA%\\ascension-launcher\\settings.json (macOS:
-~/Library/Application Support/ascension-launcher) and handed to the game as the
+...), kept in settings.json in the release folder (a source checkout:
+%APPDATA%\\ascension-launcher; macOS: ~/Library/Application Support/
+ascension-launcher) and handed to the game as the
 environment switches ps3recomp reads. PLAY starts build/win/AscensionRecomp.exe
 (macOS: build/mac/AscensionRecomp) with the disc's EBOOT.ELF; `--play` does the
 same without the window.

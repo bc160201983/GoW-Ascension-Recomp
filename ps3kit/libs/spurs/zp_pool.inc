@@ -228,6 +228,13 @@ static unsigned zp_leader_wait_us(struct SpursInst* si, int* is_due)
             continue;
         if (g_spurs_wid_block & (1u << w)) continue;
         if (si->idle[w] && si->idle_due[w] > now && si->idle_due[w] < due) { due = si->idle_due[w]; *is_due = 1; }
+        if (__builtin_expect(g_spurs_lane_thr_active != 0, 0)) {
+            for (u32 sn = 0; sn < si->nspus; sn++) {
+                if (si->slots[sn].busy) continue;
+                const uint64_t td = __atomic_load_n(&g_spurs_lane_thr_due[sn][w], __ATOMIC_RELAXED);
+                if (td > now && td < due) { due = td; *is_due = 1; }
+            }
+        }
     }
     const unsigned us = (unsigned)(due - now);
     return us ? us : 1;

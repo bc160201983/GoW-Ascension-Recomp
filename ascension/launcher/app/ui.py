@@ -18,7 +18,7 @@ from .config import (ANISO_LEVELS, APP_NAME, ASPECTS, CONFIG_FILE, CONTROL_GROUP
     TK_KEYS, VERSION, VOICE_CHAT_SHOWN, VOICE_KEYS, VOICE_LANGUAGES, VOICE_MODES, VOICE_VOLUMES, VSYNC_MODES, WINDOWS, WINDOW_SIZES, asset, fps_limit, fps_unlocked, key_label,
     load_settings, merge_ingame, physical_cores,
     save_settings)
-from .game import (online_on, title_id as game_title_id, online_dropped_patches, play_exe, installed_exe, lan_discover, start_lan_server, stop_lan_server, lan_server_running, take_discord_join, all_mods, backup_list, close_gently, disc_info, disc_problem, disc_ps3_game, game_running, icon_file,
+from .game import (online_on, title_id as game_title_id, online_dropped_patches, vulkan_on, play_exe, installed_exe, lan_discover, start_lan_server, stop_lan_server, lan_server_running, take_discord_join, all_mods, backup_list, close_gently, disc_info, disc_problem, disc_ps3_game, game_running, icon_file,
     gigabytes, local_number, join_check, join_split, language_fallback, language_options, missing, prebuild_mods, prepare_game, release_disc, restore_saves, runtime_switches,
     save_dir, split_game_files, start_game, backup_saves, watch_saves, export_saves, import_saves,
     record_install, lost_save_plan, recover_save, mark_handled, any_game_running)
@@ -89,6 +89,24 @@ def unsupported_gpu(log):
     if not gpu or 'intel' not in gpu.lower() or ' arc' in gpu.lower():
         return None
     return gpu if text.count('[pso-fail] create hr=0x80004005') >= 5 else None
+
+
+VULKAN_MESSAGE = ('The game could not start with Vulkan on this PC.\n\n'
+                  'Updating the graphics driver may help. DirectX 12 is the tested choice.\n\n'
+                  'Switch to DirectX 12 now?')
+
+
+VULKAN_END_MESSAGE = ('The game ended with code {code} while it used Vulkan.\n\n'
+                      'DirectX 12 is the tested choice. Switch to DirectX 12 now?')
+
+
+def vulkan_failed(log):
+    """Whether the run's log says that Vulkan did not start (the game then stops, it never switches by itself)."""
+    try:
+        text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    return any('[vulkan] RSX_VULKAN=1' in line and 'stopping' in line for line in text.splitlines())
 
 
 class Tail:
@@ -2793,6 +2811,12 @@ class Launcher(Look):
             if self.messagebox.askyesno(APP_NAME, tr(AVX2_SSE_MESSAGE if ran_sse else AVX2_MESSAGE, code=code)):
                 self.open_path(self.log_path())
             return
+        if vulkan_failed(self.log_path()):
+            self.refresh_status(tr('Vulkan could not start.'))
+            if self.messagebox.askyesno(APP_NAME, tr(VULKAN_MESSAGE)):
+                self.var('graphics_api').set('dx12')
+                self.refresh_status(tr('DirectX 12 is chosen. Press PLAY to start again.'))
+            return
         gpu = unsupported_gpu(self.log_path())
         if gpu:
             self.refresh_status(tr('Your graphics card may not be able to run the game.'))
@@ -2800,6 +2824,10 @@ class Launcher(Look):
                 self.open_path(self.log_path())
             return
         self.refresh_status(tr('The game ended with code {code}.', code=code))
+        if vulkan_on(self.s) and self.messagebox.askyesno(APP_NAME, tr(VULKAN_END_MESSAGE, code=code)):   # a crash inside a driver writes no line of ours
+            self.var('graphics_api').set('dx12')
+            self.refresh_status(tr('DirectX 12 is chosen. Press PLAY to start again.'))
+            return
         if self.messagebox.askyesno(APP_NAME, tr("The game ended with code {code}.\nOpen this run's log?", code=code)):
             self.open_path(self.log_path())
 

@@ -184,7 +184,7 @@ static uint64_t st_fingerprint(const uint8_t* image, uint32_t size)
 }
 
 /* ---- ST_POOL: parked task threads ------------------------------------------------------------------------------- */
-typedef struct st_worker { HANDLE ev; spu_async_job* job; struct st_worker* next; int idle; } st_worker;
+typedef struct st_worker { HANDLE ev; spu_async_job* job; struct st_worker* next; int idle; uint8_t* ls_buf; } st_worker;
 static st_worker* s_stp_idle;
 static SRWLOCK s_stp_lock = SRWLOCK_INIT;
 
@@ -213,12 +213,12 @@ static void st_tls_reset(void)
 }
 
 /* The body of spu_async_thread for one job, minus the thread start (done once by the worker). */
-static void st_run_one(spu_async_job* j)
+static void st_run_one(spu_async_job* j, uint8_t* pooled_ls)
 {
     { extern int host_spu_side_prio(void); const int sp = host_spu_side_prio();
       const int want = sp ? sp : THREAD_PRIORITY_NORMAL;
       if (GetThreadPriority(GetCurrentThread()) != want) SetThreadPriority(GetCurrentThread(), want); }
-    spu_async_run(j);
+    spu_async_run_ls(j, pooled_ls);
     { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
       extern void spu_coh_forget_range(uintptr_t, uintptr_t);
       spu_coh_forget_range((uintptr_t)lo, (uintptr_t)hi);
@@ -232,7 +232,9 @@ static DWORD WINAPI spu_async_thread_pooled(LPVOID p)
     if (s_st_noboost) SetThreadPriorityBoost(GetCurrentThread(), TRUE);   /* ST_POOL_NOBOOST (test): no wake boost */
     spu_async_job* j = w->job;
     for (;;) {
-        st_run_one(j);
+        if (st_fast_ls_on() && !w->ls_buf)
+            w->ls_buf = (uint8_t*)_aligned_malloc(SPU_LS_SIZE, 64);
+        st_run_one(j, w->ls_buf);
         if (s_st_pool_tls) st_tls_reset();
         /* park, unless enough threads park already (then exit, as every task thread did before) */
         AcquireSRWLockExclusive(&s_stp_lock);
@@ -258,6 +260,7 @@ static DWORD WINAPI spu_async_thread_pooled(LPVOID p)
         if (leave) { __atomic_add_fetch(&s_st_pool_exit, 1, __ATOMIC_RELAXED); break; }
         j = w->job;
     }
+    if (w->ls_buf) _aligned_free(w->ls_buf);
     CloseHandle(w->ev); free(w);
     return 0;
 }

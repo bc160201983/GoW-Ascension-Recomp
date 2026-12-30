@@ -392,6 +392,16 @@ def build_all(usrdir, cache_dir, game_exe, cwd, report, stop, extra_dirs=(), rew
     env['LD_FP_PREBUILD_ONLY'] = '1'
     env['LD_FP_PREBUILD'] = str(lst)
     env['RSX_SHADER_CACHE_DIR'] = str(cache)
+    try:
+        from . import game as _game
+        sw = _game.runtime_switches(game_exe)
+    except Exception:
+        sw = ()
+    for k in ('LD_FP_PREBUILD_FAST', 'LD_UBER_CACHE'):
+        if k in sw:
+            env.setdefault(k, '1')
+    if not background and 'LD_FP_PREBUILD_PSOLIB' in sw:
+        env.setdefault('LD_FP_PREBUILD_PSOLIB', '1')
     if background:
         env['LD_FP_PREBUILD_BG'] = '1'
         env['LD_FP_PREBUILD_THREADS'] = '2'

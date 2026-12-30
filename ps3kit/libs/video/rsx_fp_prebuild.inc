@@ -112,6 +112,7 @@ static struct {
     ID3D12RootSignature* rs_x;
     ID3D12RootSignature* rs_u;
     ID3D12RootSignature* rs_pu;
+    ID3D12RootSignature* rs_p;
     ID3DBlob* dummy_vs;
     ID3DBlob* dummy_ps;
     u32 vendor, device;
@@ -200,7 +201,7 @@ static int ld_fpb_next(u8* kind, const char** t, u32* len, u32* ctrl)
 static void ld_fpb_compile_one_vs(const char* text, u32 len, u32 input_mask, int strict)
 {
     const u64 h = fnv1a(text, len, 1469598103934665603ull);
-    const u64 dh = (strict ? h ^ 0x5354524943540000ull : h) ^ 0x4458494C00000000ull;
+    const u64 dh = (strict ? h ^ 0x5354524943540000ull : h) ^ (s_ld_vk ? 0x5350525600000000ull : 0x4458494C00000000ull);
     const u64 ck = dh ^ 0x5600000000000000ull;
     if (!ld_fpb_claim(ck)) { InterlockedIncrement64(&s_fpb.skipped); InterlockedIncrement64(&s_fpb.vs_skipped); return; }
     char path[MAX_PATH];
@@ -233,7 +234,7 @@ static void ld_fpb_compile_one_vs(const char* text, u32 len, u32 input_mask, int
 static void ld_fpb_compile_one_ps(const char* text, u32 len)
 {
     const u64 h = fnv1a(text, len, 1469598103934665603ull);
-    const u64 dh = h ^ 0x4458494C00000000ull;
+    const u64 dh = h ^ (s_ld_vk ? 0x5350525600000000ull : 0x4458494C00000000ull);
     const u64 ck = dh ^ 0x5000000000000000ull;
     if (!ld_fpb_claim(ck)) { InterlockedIncrement64(&s_fpb.skipped); InterlockedIncrement64(&s_fpb.ps_skipped); return; }
     u8 nrt = 1;
@@ -244,7 +245,7 @@ static void ld_fpb_compile_one_ps(const char* text, u32 len)
     const u8 has_depth = strstr(text, "SV_Depth") != NULL ? 1 : 0;
 
     char path[MAX_PATH];
-    if (ld_fpk_has(h, len) || (shader_disk_cache_path(path, 'P', dh, len) && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)) {
+    if ((!s_ld_vk && ld_fpk_has(h, len)) || (shader_disk_cache_path(path, 'P', dh, len) && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)) {
         InterlockedIncrement64(&s_fpb.skipped);
         InterlockedIncrement64(&s_fpb.ps_skipped);
         ld_fpb_add_ps_warm(dh, len, nrt, has_depth);
@@ -304,7 +305,7 @@ static DWORD WINAPI ld_fpb_thread(void* arg)
             } else {
                 InterlockedIncrement64(&s_fpb.refused);
             }
-            if (ok_an && an.exact && an.input_mask != 0xFFFFu) {
+            if (!ld_fp_prebuild_fast() && ok_an && an.exact && an.input_mask != 0xFFFFu) {
                 if (rsx_vp_decompile_ex((const u8*)raw, len, 0u, scratch, 256u * 1024u) > 0) {
                     const u32 vl = (u32)strlen(scratch);
                     ld_fpb_compile_one_vs(scratch, vl, 0xFFFFu, base_strict);
@@ -389,9 +390,9 @@ static int ld_fpb_start(int only)
           off += chunk;
       }
       s_fpb.list_hash = lh; }
-    SYSTEM_INFO si; GetSystemInfo(&si);
+    const int acpus = ld_affinity_cpus();
     const char* e = getenv("LD_FP_PREBUILD_THREADS");
-    int n = e ? atoi(e) : only ? (int)si.dwNumberOfProcessors - 1 : (int)si.dwNumberOfProcessors / 4;
+    int n = e ? atoi(e) : only ? acpus - 1 : acpus / 4;
     if (n < 1) n = 1; if (n > 32) n = 32;
     s_fpb.only = only; s_fpb.t0 = ps3_qpc_us(); s_fpb.live = n + 1;
     { size_t recs = 0, q = s_fpb.pos;
@@ -571,6 +572,20 @@ static int ld_fpb_open_d3d(void)
     }
     if (err) { err->lpVtbl->Release(err); err = NULL; }
 
+    /* Build headless rs_p matching gp_make_rootsig()'s g.rootsig_p (GP_PULL=1 non-dyn recipes) */
+    D3D12_ROOT_PARAMETER xpp[8]; memcpy(xpp, xp, sizeof xp);
+    memset(&xpp[5], 0, sizeof xpp[5]); xpp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; xpp[5].Descriptor.ShaderRegister = 20; xpp[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    memset(&xpp[6], 0, sizeof xpp[6]); xpp[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; xpp[6].Descriptor.ShaderRegister = 21; xpp[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    memset(&xpp[7], 0, sizeof xpp[7]); xpp[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; xpp[7].Constants.ShaderRegister = 4; xpp[7].Constants.Num32BitValues = 36; xpp[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    D3D12_ROOT_SIGNATURE_DESC ppd = rsd; ppd.NumParameters = 8; ppd.pParameters = xpp;
+    sig = NULL;
+    if (SUCCEEDED(D3D12SerializeRootSignature(&ppd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) && sig) {
+        s_fpb.dev->lpVtbl->CreateRootSignature(s_fpb.dev, 0, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
+                                               &IID_ID3D12RootSignature, (void**)&s_fpb.rs_p);
+        sig->lpVtbl->Release(sig);
+    }
+    if (err) { err->lpVtbl->Release(err); err = NULL; }
+
     /* Compile minimal dummy VS & PS for per-stage driver warming */
     static const char k_dvs[] =
         "struct PSInput { float4 position:SV_POSITION; float4 col0:COLOR0; float4 col1:COLOR1; float4 fog:FOG;\n"
@@ -696,6 +711,7 @@ static void ld_fpb_close_d3d(void)
 {
     if (s_fpb.dummy_vs) { s_fpb.dummy_vs->lpVtbl->Release(s_fpb.dummy_vs); s_fpb.dummy_vs = NULL; }
     if (s_fpb.dummy_ps) { s_fpb.dummy_ps->lpVtbl->Release(s_fpb.dummy_ps); s_fpb.dummy_ps = NULL; }
+    if (s_fpb.rs_p) { s_fpb.rs_p->lpVtbl->Release(s_fpb.rs_p); s_fpb.rs_p = NULL; }
     if (s_fpb.rs_pu) { s_fpb.rs_pu->lpVtbl->Release(s_fpb.rs_pu); s_fpb.rs_pu = NULL; }
     if (s_fpb.rs_u) { s_fpb.rs_u->lpVtbl->Release(s_fpb.rs_u); s_fpb.rs_u = NULL; }
     if (s_fpb.rs_x) { s_fpb.rs_x->lpVtbl->Release(s_fpb.rs_x); s_fpb.rs_x = NULL; }
@@ -720,12 +736,12 @@ static int ld_fpb_run_warm(void)
         fflush(stderr);
         return 0;
     }
-    SYSTEM_INFO si; GetSystemInfo(&si);
+    const int acpus = ld_affinity_cpus();
     const char* et = getenv("LD_FP_WARM_THREADS");
     const char* ebg = getenv("LD_FP_PREBUILD_BG");
     int nt = et && atoi(et) > 0 ? atoi(et)
            : (ebg && ebg[0] == '1') ? 1
-           : (int)si.dwNumberOfProcessors - 1;
+           : acpus - 1;
     if (nt < 1) nt = 1;
     /* Cap AMD default at 8 threads (linear scaling verified on Adrenalin, with automatic fallback to 2 on device-removed). */
     const int max_nt = (s_fpb.vendor == 0x1002 && !(et && atoi(et) > 0)) ? 8 : 16;
@@ -818,6 +834,7 @@ int rsx_fp_prebuild_main(void)
     int rc = phase1_ok ? 0 : 1;
     if (!rc && s_fpb.dev) {
         if (ld_fpb_run_warm() != 0) rc = 2;
+        else { const char* ep = getenv("LD_FP_PREBUILD_PSOLIB"); if (ep && ep[0] == '1') ld_fpb_run_psolib(); }
     }
     ld_fpb_close_d3d();
     return rc;

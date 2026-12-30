@@ -23,7 +23,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from .config import GAME_ID, GAME_IDS, ROOT, US_ID, WINDOWS, WORK
+from .config import GAME_ID, GAME_IDS, PREPARED_EBOOT, ROOT, US_ID, WINDOWS, WORK
 from . import us_eboot
 
 ORIGINAL_MD5 = '4c12e201bd8579dbd4f9410b4c65af3c'   # decrypted EBOOT.ELF, BCES01741 v1.00
@@ -37,7 +37,7 @@ PATCHES = [
     (3900298, 'af14', '913c'), (4164336, '80bf', '38a0'), (4164339, '20', '00'),
     (6818496, '580243', '408000'), (6823236, '58268d', '408000'), (8433428, 'bf80', '4270'),
 ]
-PREPARED = WORK / 'eboot' / 'EBOOT.ELF'
+PREPARED = PREPARED_EBOOT
 NO_WINDOW = 0x08000000 if WINDOWS else 0
 
 

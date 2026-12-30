@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from .config import (CONFIG_DIR, FPS_LIMIT, GAME_EXE, GAME_ID, GAME_IDS, HERE, INGAME_FILE, KNOWN_SWITCHES, LANGUAGES, LANGUAGES_US, MAC, MP_MODES,
+from .config import (CONFIG_DIR, SHARED_DIR, FPS_LIMIT, GAME_EXE, GAME_ID, GAME_IDS, HERE, INGAME_FILE, KNOWN_SWITCHES, LANGUAGES, LANGUAGES_US, MAC, MP_MODES,
                      ROOT, SWITCHES, US_ID, fps_limit, mp_map_choices, physical_cores, WINDOWS, asset,
                      INSTALL, SHARED_CONFIG_FILE, VERSION, VOICE_CHAT_SHOWN, VOICE_KEYS, VOICE_MODES)
 from .i18n import current, tr
@@ -850,6 +850,57 @@ def token_file():
     return dst
 
 
+def vulkan_files(exe):
+    """Whether Vulkan's shader compiler is there (the game looks in <exe folder>/vulkan): without it the game stops at the start."""
+    return not WINDOWS or (Path(exe).parent / 'vulkan' / 'dxcompiler.dll').is_file()
+
+
+def vulkan_on(s, switches=None):
+    """Whether the game is to draw with Vulkan: chosen, and this build of the game has it with its files."""
+    if s.get('graphics_api', 'dx12') != 'vulkan' or not vulkan_files(play_exe(s)):
+        return False
+    return 'RSX_VULKAN' in (runtime_switches(play_exe(s)) if switches is None else switches)
+
+
+_rtx = []
+
+
+def rtx_series():
+    """The newest NVIDIA RTX series in this PC (20, 30, 40, 50), 0 without one."""
+    if not _rtx:
+        best = 0
+        if WINDOWS:
+            import ctypes
+            import winreg
+            # the display adapters that are in the PC now (Windows keeps the names of removed ones too)
+            cm, kind, n = ctypes.WinDLL('cfgmgr32'), '{4d36e968-e325-11ce-bfc1-08002be10318}', ctypes.c_ulong()
+            cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(n), kind, 0x300)   # of this class, present
+            ids = ctypes.create_unicode_buffer(n.value + 1)
+            cm.CM_Get_Device_ID_ListW(kind, ids, n, 0x300)
+            for device in filter(None, ids[:].split('\0')):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, 'SYSTEM\\CurrentControlSet\\Enum\\' + device) as k:
+                        name = str(winreg.QueryValueEx(k, 'DeviceDesc')[0])
+                except OSError:
+                    continue
+                m = re.search(r'GeForce RTX (\d)0\d\d', name)
+                best = max(best, int(m[1]) * 10 if m else 50 if 'Blackwell' in name else
+                           40 if 'RTX' in name and 'Ada' in name else 20 if 'NVIDIA' in name and 'RTX' in name else 0)
+        _rtx.append(best)
+    return _rtx[0]
+
+
+def dlss_level(exe, switches=None):
+    """What NVIDIA DLSS can do with this game and this PC: 0 nothing, 1 DLAA / DLSS and Reflex, 2 also frame
+    generation (RTX 40), 3 also up to 4x (RTX 50). The game needs NVIDIA's files in its own folder's dlss folder."""
+    if 'DLSS_MODE' not in (runtime_switches(exe) if switches is None else switches):
+        return 0
+    if not (Path(exe).parent / 'dlss' / 'sl.interposer.dll').is_file():
+        return 0
+    n = rtx_series()
+    return 3 if n >= 50 else 2 if n >= 40 else 1 if n else 0
+
+
 def game_environment(s, switches=None):
     """The game's environment from the settings. `switches` is the set the
     executable reads (runtime_switches); a setting whose switch it does not
@@ -857,6 +908,35 @@ def game_environment(s, switches=None):
     if switches is None:
         switches = runtime_switches(play_exe(s))
     env = dict(os.environ)
+    # DirectX 12 or Vulkan. AMD FSR is a DirectX 12 library: with Vulkan its anti-aliasing becomes SMAA and
+    # frame generation is off (the saved settings stay as they are).
+    if vulkan_on(s, switches):
+        env['RSX_VULKAN'] = '1'
+        s = dict(s, fsr='0', smaa='1' if s.get('fsr', '0') == 'aa' or s.get('dlss', '0') != '0' else s['smaa'])
+    else:
+        env.pop('RSX_VULKAN', None)
+        if s.get('fsr', '0') == 'aa':   # the game uses it only while FSR rests (title screens) or cannot run
+            s = dict(s, smaa='1')
+    # NVIDIA DLSS (DirectX 12, an RTX card): the settings stay as they are where it cannot run. SMAA stays on under it:
+    # the game uses it only when DLSS did not start.
+    for key in ('DLSS_MODE', 'DLSS_FG', 'DLSS_REFLEX', 'DLSS_OBJECTS'):
+        env.pop(key, None)
+    nv = 0 if vulkan_on(s, switches) else dlss_level(play_exe(s), switches)
+    dlss = s.get('dlss', '0') if nv else '0'
+    frames = s.get('dlss_fg', '0') if nv >= 2 else '0'
+    if nv == 2 and frames != '0':
+        frames = '2x'
+    if dlss != '0' or frames != '0':
+        s = dict(s, fsr='0')
+        env['DLSS_OBJECTS'] = '1'
+        if dlss != '0':
+            s = dict(s, smaa='1')
+            env['DLSS_MODE'] = dlss
+        if frames != '0':
+            env['DLSS_FG'] = frames
+    reflex = s.get('reflex', '0') if nv and s.get('fsr', '0') == '0' else '0'   # the game: not with AMD FSR
+    if reflex != '0' or frames != '0':   # frame generation needs Reflex
+        env['DLSS_REFLEX'] = reflex if reflex != '0' else 'on'
     env['PS3_SYS_LANG'] = effective_language(s)
     env['PS3_ENTER_BUTTON'] = s['enter_button']
     env['PS3_WINDOW_SIZE'] = s['window_size']
@@ -888,6 +968,8 @@ def game_environment(s, switches=None):
             env['PS3_PATCHES'] = '|'.join(n for n in names if n != 'Disable Motion Blur') or 'none'
         if fsr == 'fg' and 'PS3_VSYNC' in switches:
             s = dict(s, vsync='1')
+    if 'DLSS_OBJECTS' in env and names is not None:   # DLSS reads the objects' motion there too
+        env['PS3_PATCHES'] = '|'.join(n for n in names if n != 'Disable Motion Blur') or 'none'
     env.setdefault('PS3_FPS_LIMIT', fps_limit(s, names))         # the cap (60 or 30) with Unlock FPS on, else 30
     env.setdefault('LD_PERF_OVERLAY_FPS', fps_limit(s, names))   # what the overlay's SPD compares with
     # Prerendered cutscenes and intro movies (a runtime switch being added;
@@ -906,14 +988,29 @@ def game_environment(s, switches=None):
     for key in ('NCONV_DEC_EXT', 'RSX_DSP_BATCH', 'PE_LEAN', 'LD_PSO_DC', 'LD_VB_ONCE', 'LD_TEX_FASTHASH', 'LD_TEX_PACK_ASYNC', 'LD_FP_PREBUILT_AUTO'):
         if key in switches:
             env.setdefault(key, '1')
-    # Verified low-CPU single-thread + texture gains gated on playfast builds ('LD_PSO_DC' in switches so older play.exe is untouched).
+    # Verified low-CPU single-thread + shader/PSO + texture gains gated on playfast builds ('LD_PSO_DC' in switches so older play.exe is untouched).
     if 'LD_PSO_DC' in switches:
         for key, val in (
             ('F240_CUT', '1'), ('N210_FAST', '1'), ('N201_DATOM', '1'),
-            ('GP_PULL', '1'), ('W_VDIRECT', '3'), ('LD_TEX_WW_EVERY', '4'),
+            ('GP_PULL', '1'), ('W_VDIRECT', '3'),   # never LD_TEX_WW_EVERY=4 again: a table the game uses every second frame was never looked at (light flicker, issue 75)
+            ('SPURS_EXT_MASK', '0x00040000'), ('W2_IDX_SPARSE', '2'),
+            ('SPURS_PRIO', '9=7,10=7,11=7,12=7,13=6'), ('NEXEC_THR_BACKOFF_US', '300'),
+            ('LD_UBER_CACHE', '1'), ('LD_UBER_FPDYN_NOBURST', '1'), ('LD_PSO_AFFINITY', '1'),
         ):
             if key in switches:
                 env.setdefault(key, val)
+    # PF10-only: fixed ST_FAST_LS pool (leaked on pf9 / sse-pf9) + verified native CPU switches, gated on 'NCONV_C5_FAST' in switches.
+    if 'LD_PSO_DC' in switches and 'NCONV_C5_FAST' in switches:
+        for key, val in (
+            ('ST_FAST_LS', '1'),
+            ('HLE_FAST', '1'), ('NJC_PUTSCAN', '1'), ('GCM_WALK_FAST', '1'), ('LD_WALK_FAST', '1'),
+            ('SPU_OVL229_NATIVE', '1'), ('SPU_PARTICLE_NATIVE', '1'), ('SPU_OVL202_NATIVE', '1'),
+            ('SPU_AUDIO_NATIVE', '1'), ('NR_C4_FAST', '1'), ('NCONV_C5_FAST', '1'), ('NJ200_FAST', '1'),
+        ):
+            if key in switches:
+                env.setdefault(key, val)
+    else:
+        env.pop('ST_FAST_LS', None)
     # Multi-core boost (Step 3, default ON on >= 8 physical cores): parallel RSX recorder + SPU helpers.
     mc_default = '1' if physical_cores() >= 8 else '0'
     mc_boost = 'P1_GPDIRECT' in switches and s.get('multicore_boost', mc_default) == '1'
@@ -1287,7 +1384,7 @@ def restore_saves(backup):
 # replaces is moved to gamedata\replaced-saves\<time>\, and backup_saves() runs first). A found save
 # that is OLDER than the one here (a player who started again in the new folder) is only offered.
 # Each find is acted on or offered once (installs.json 'handled'), so a Restore is not undone later.
-INSTALLS_FILE = CONFIG_DIR / 'installs.json'
+INSTALLS_FILE = SHARED_DIR / 'installs.json'         # shared by every copy of the port on this PC
 SAVE_REL = Path('gamedata') / 'dev_hdd0' / 'home' / '00000001' / 'savedata'
 NEWER_S = 60                     # a found save must be this much newer to replace one
 

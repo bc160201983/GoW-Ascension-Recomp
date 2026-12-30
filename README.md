@@ -25,13 +25,13 @@ anyone can run (no Sony servers): see [Online multiplayer](#online-multiplayer).
 
 ## Download (ready to play)
 
-The [Releases](../../releases) page has **GodOfWarAscension-0.5.1-windows.zip** (pre-release; 0.2.2 is the last stable one): extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
+The [Releases](../../releases) page has **GodOfWarAscension-0.6.0-windows.zip** (pre-release; 0.2.2 is the last stable one): extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
 
 The ready-made build includes the hand-written native SPU code, so it is faster in heavy fights than a build made from this source alone.
 
 ## What has been fixed so far
 
-Highlights from 0.1.0 (2026-10-30) to 0.5.0. The full list is in [CHANGELOG.md](CHANGELOG.md).
+Highlights from 0.1.0 (2026-10-30) to 0.6.0. The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 **Speed**
 - More of the game runs as real PC code (SPU jobs rewritten natively): much faster on 4-8 core CPUs (0.1.12, 0.1.22).
@@ -243,6 +243,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build.ps1
 ```
 
 The first run configures CMake. The game is `ascension\build\win\AscensionRecomp.exe`, with `SDL2.dll` and the FFmpeg DLLs copied beside it. The build log is `ascension\build\logs\build.log`.
+
+For the Vulkan choice, install the [Vulkan SDK](https://vulkan.lunarg.com/), configure with `-DPS3RECOMP_RSX_WIN_VULKAN=ON`, and copy the SDK's `dxcompiler.dll` to `ascension\build\win\vulkan\`.
 
 ### 6. Play
 

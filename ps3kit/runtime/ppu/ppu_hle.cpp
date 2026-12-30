@@ -263,22 +263,23 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
             fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
         return;
     }
+    /* HLE_FAST=1 (default OFF): O(1) open-addressed hash tables for g_ctx & g_hle_nids, skip
+     * unconditional 320 KB ppu_prof_resolve_host binary search when profiler is off, and avoid
+     * dirty cross-core stores to g_last_hle_nid / g_last_hle_name when unchanged. */
+    static int s_hle_fast = -1, s_prof_on = -1;
+    if (__builtin_expect(s_hle_fast < 0, 0)) {
+        const char* ef = getenv("HLE_FAST");
+        s_hle_fast = (ef && ef[0] == '1') ? 1 : 0;
+        const char* ep = getenv("PS3_PPU_PROF");
+        s_prof_on = (ep && *ep && ep[0] != '0') ? 1 : 0;
+    }
     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
-    g_last_hle_nid = nid;
-    /* Stamp the NAME here too, not only where a handler is found below.
-     *
-     * These are read as a pair -- the watchdog prints "last HLE call = <nid>
-     * (<name>)" -- but they were written at different points: the nid on every
-     * dispatch, the name only when a handler resolved. So an UNIMPLEMENTED nid
-     * advanced the number and left the previous implemented call's name behind,
-     * and the pair printed as one confident fact.
-     *
-     * Guitar Hero III wedges on sys_spinlock_unlock (0x5267CB35) and the
-     * watchdog reported it as "cellPadInit" -- which for a game that needs a
-     * guitar controller is an extremely convincing wrong answer. Placeholder
-     * now, overwritten with the real name once the handler is known. */
-    g_last_hle_name = "(unimplemented)";
+    if (!s_hle_fast || s_prof_on)
+        ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    if (!s_hle_fast || g_last_hle_nid != nid)
+        g_last_hle_nid = nid;
+    if (!s_hle_fast)
+        g_last_hle_name = "(unimplemented)";
 
     /* Boot trace: log the first N HLE calls (PS3_HLE_TRACE=N). Invaluable for
      * new-SDK bring-up (e.g. PSL1GHT) where the failure is "nothing happens". */
@@ -642,8 +643,48 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         }
     }
 
-    for (uint32_t i = 0; i < g_ctx_count; i++)
-        if (g_ctx[i].nid == nid) {
+    int ctx_idx = -1;
+    if (s_hle_fast && g_ctx_count > 0) {
+        enum { CTX_HSZ = 256, CTX_HMSK = CTX_HSZ - 1 };
+        static uint32_t s_ch_nid[CTX_HSZ];
+        static int16_t  s_ch_idx[CTX_HSZ];
+        static volatile uint32_t s_ch_cnt = 0;
+        static volatile long s_ch_lock = 0;
+        const uint32_t cur = g_ctx_count;
+        if (__builtin_expect(__atomic_load_n(&s_ch_cnt, __ATOMIC_ACQUIRE) != cur, 0)) {
+            if (!__atomic_exchange_n(&s_ch_lock, 1, __ATOMIC_ACQUIRE)) {
+                if (s_ch_cnt != cur && cur < CTX_HSZ) {
+                    for (int k = 0; k < CTX_HSZ; k++) s_ch_idx[k] = -1;
+                    for (uint32_t i = 0; i < cur; i++) {
+                        uint32_t h = (g_ctx[i].nid * 2654435761u) & CTX_HMSK;
+                        while (s_ch_idx[h] >= 0) h = (h + 1u) & CTX_HMSK;
+                        s_ch_nid[h] = g_ctx[i].nid;
+                        s_ch_idx[h] = (int16_t)i;
+                    }
+                    __atomic_store_n(&s_ch_cnt, cur, __ATOMIC_RELEASE);
+                }
+                __atomic_store_n(&s_ch_lock, 0, __ATOMIC_RELEASE);
+            }
+        }
+        if (__builtin_expect(__atomic_load_n(&s_ch_cnt, __ATOMIC_ACQUIRE) == cur, 1)) {
+            uint32_t h = (nid * 2654435761u) & CTX_HMSK;
+            for (;;) {
+                int16_t idx = s_ch_idx[h];
+                if (idx < 0) break;
+                if (s_ch_nid[h] == nid) { ctx_idx = (int)idx; break; }
+                h = (h + 1u) & CTX_HMSK;
+            }
+        } else {
+            for (uint32_t i = 0; i < cur; i++)
+                if (g_ctx[i].nid == nid) { ctx_idx = (int)i; break; }
+        }
+    } else {
+        for (uint32_t i = 0; i < g_ctx_count; i++)
+            if (g_ctx[i].nid == nid) { ctx_idx = (int)i; break; }
+    }
+    if (ctx_idx >= 0) {
+        const uint32_t i = (uint32_t)ctx_idx;
+        {
             ps3_msf("hle:%s", g_ctx[i].name);
             /* Record the name here too. This loop dispatches every
              * ps3_hle_register_ctx handler -- which is the whole sysPrxForUser
@@ -655,7 +696,8 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
              * Guitar Hero III wedges in sys_spinlock_unlock and was reported as
              * "cellPadInit", which for a game that needs a guitar controller is
              * a very convincing wrong answer to chase. */
-            g_last_hle_name = g_ctx[i].name;
+            if (!s_hle_fast || g_last_hle_name != g_ctx[i].name)
+                g_last_hle_name = g_ctx[i].name;
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
             /* PS3_CALLTRACE (lv2_register.c): these handlers too (waits, fs,
@@ -673,9 +715,49 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
             return;
         }
+    }
 
-    ps3_nid_entry* e = g_hle_inited ? ps3_nid_table_find(&g_hle_nids, nid) : nullptr;
+    ps3_nid_entry* e = nullptr;
+    if (g_hle_inited) {
+        if (s_hle_fast) {
+            enum { NID_HSZ = 4096, NID_HMSK = NID_HSZ - 1 };
+            static uint32_t s_nh_nid[NID_HSZ];
+            static int32_t  s_nh_idx[NID_HSZ];
+            static volatile uint32_t s_nh_cnt = 0;
+            static volatile long s_nh_lock = 0;
+            const uint32_t cur = g_hle_nids.count;
+            if (__builtin_expect(__atomic_load_n(&s_nh_cnt, __ATOMIC_ACQUIRE) != cur, 0)) {
+                if (!__atomic_exchange_n(&s_nh_lock, 1, __ATOMIC_ACQUIRE)) {
+                    if (s_nh_cnt != cur && cur < NID_HSZ) {
+                        for (int k = 0; k < NID_HSZ; k++) s_nh_idx[k] = -1;
+                        for (uint32_t i = 0; i < cur; i++) {
+                            uint32_t h = (g_hle_nids.entries[i].nid * 2654435761u) & NID_HMSK;
+                            while (s_nh_idx[h] >= 0) h = (h + 1u) & NID_HMSK;
+                            s_nh_nid[h] = g_hle_nids.entries[i].nid;
+                            s_nh_idx[h] = (int32_t)i;
+                        }
+                        __atomic_store_n(&s_nh_cnt, cur, __ATOMIC_RELEASE);
+                    }
+                    __atomic_store_n(&s_nh_lock, 0, __ATOMIC_RELEASE);
+                }
+            }
+            if (__builtin_expect(__atomic_load_n(&s_nh_cnt, __ATOMIC_ACQUIRE) == cur, 1)) {
+                uint32_t h = (nid * 2654435761u) & NID_HMSK;
+                for (;;) {
+                    int32_t idx = s_nh_idx[h];
+                    if (idx < 0) break;
+                    if (s_nh_nid[h] == nid) { e = &g_hle_nids.entries[idx]; break; }
+                    h = (h + 1u) & NID_HMSK;
+                }
+            } else {
+                e = ps3_nid_table_find(&g_hle_nids, nid);
+            }
+        } else {
+            e = ps3_nid_table_find(&g_hle_nids, nid);
+        }
+    }
     if (!e || !e->handler) {
+        if (s_hle_fast) g_last_hle_name = "(unimplemented)";
         /* Recorded before the diagnostic paths below, several of which return
          * early. An import moving between resolved and unresolved is exactly the
          * kind of change the gate exists to catch. */
@@ -743,7 +825,8 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         ctx->gpr[3] = 0;   /* CELL_OK-ish so the game keeps going */
         return;
     }
-    g_last_hle_name = e->name;
+    if (!s_hle_fast || g_last_hle_name != e->name)
+        g_last_hle_name = e->name;
     /* PS3_HLE_HIST=<seconds>: the most called imports over each window, by
      * name -- which clock a title's movie player reads, what a frame calls.
      * Counts are unsynchronised (a lost increment does not change the top). */

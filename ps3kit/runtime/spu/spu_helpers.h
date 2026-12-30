@@ -1233,6 +1233,20 @@ SPU__XS_INLINE u128 spu__xs_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
             return spu__xs_st(_mm_castps_si128(spu__xs_pos0f(_mm_fmadd_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y),
                                                                           _mm_castsi128_ps(z)))));
     }
+#elif defined(SPU_XFLOAT_APPROX)
+    /* Non-FMA x86 (SSE4.2) fast path in SPU RZ+FTZ+DAZ mode: product of two finite singles is exact in double
+     * (48 <= 53 mantissa bits), and under RZ trunc24(trunc53(a*b + c)) == trunc24(a*b + c). Clamping a, b to
+     * +-FLT_MAX matches the __FMA__ SPU_XFLOAT_APPROX path and eliminates spu__xs_fma_exact2 + ldmxcsr stalls. */
+    if (csr == SPU_MXCSR_SPU_BITS) {
+        const __m128 x = _mm_castsi128_ps(_mm_xor_si128(spu__xs_clamp_smax(spu__xs_ld(a)), _mm_set1_epi32((int)negp)));
+        const __m128 y = _mm_castsi128_ps(spu__xs_clamp_smax(spu__xs_ld(b)));
+        const __m128 z = _mm_castsi128_ps(_mm_xor_si128(spu__xs_ld(c), _mm_set1_epi32((int)negc)));
+        const __m128d lo = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(y)), _mm_cvtps_pd(z));
+        const __m128d hi = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)),
+                                                 _mm_cvtps_pd(_mm_movehl_ps(y, y))),
+                                      _mm_cvtps_pd(_mm_movehl_ps(z, z)));
+        return spu__xs_st(_mm_castps_si128(spu__xs_pos0f(_mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)))));
+    }
 #endif
     if (csr == SPU_MXCSR_SPU_BITS) return spu__xs_fma_exact2(a, b, c, negp, negc, 1);
     if (!csr) return spu__xs_fma_exact2(a, b, c, negp, negc, 0);

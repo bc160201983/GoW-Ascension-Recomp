@@ -165,6 +165,19 @@ static u16 s_io_address_table[65536];
 static u16 s_ea_address_table[65536];
 static u16 s_io_last_ea[65536];   /* per IO page: the ea page it last mapped + 1 (0 = never) */
 volatile u32 g_gcm_io_remap_gen;  /* bumped when an IO page comes back for other main memory */
+static volatile u32 s_io_map_gen = 1;  /* bumped on every populate/clear of s_io_address_table */
+static int s_gcm_walk_fast = -1;
+static int s_gcm_trace_ring = -1;
+static inline int gcm_walk_fast_on(void)
+{
+    if (__builtin_expect(s_gcm_walk_fast < 0, 0)) {
+        const char* e = getenv("GCM_WALK_FAST");
+        s_gcm_walk_fast = (e && e[0] == '1') ? 1 : 0;
+        const char* et = getenv("GCM_TRACE_RING");
+        s_gcm_trace_ring = (et && et[0] == '1') ? 1 : 0;
+    }
+    return s_gcm_walk_fast;
+}
 /* Mapping and unmapping (the IO page tables, the mapping list, gcm_io_alloc):
  * one thread at a time, as libgcm's own gcmio lock does. */
 static volatile long s_io_lock;
@@ -416,6 +429,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
         if (was) { again++; if (was != (u16)(ea_page + i + 1)) other++; }
         s_io_last_ea[io_page + i] = (u16)(ea_page + i + 1);
     }
+    __atomic_add_fetch(&s_io_map_gen, 1u, __ATOMIC_RELEASE);
     if (again) {
         g_gcm_io_remap_gen++;
         static int said;
@@ -437,6 +451,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
         s_ea_address_table[io_page + i] = 0xFFFF;
         offset_table_write_through(ea_page + i, io_page + i);
     }
+    __atomic_add_fetch(&s_io_map_gen, 1u, __ATOMIC_RELEASE);
 }
 
 /* Find an IO mapping by EA */
@@ -821,6 +836,19 @@ void cellGcm_request_tick(void)
  * pending notifications untouched when another pump is active. */
 void ppu_gcm_pump(void)
 {
+    static int s_pump_fast = -1;
+    if (__builtin_expect(s_pump_fast < 0, 0)) {
+        const char* ef = getenv("HLE_FAST");
+        s_pump_fast = (ef && ef[0] == '1') ? 1 : 0;
+    }
+    if (s_pump_fast) {
+#ifdef _WIN32
+        if (__builtin_expect(!s_gcm_pending && !s_user_pending, 1)) return;
+#else
+        if (__builtin_expect(!atomic_load_explicit(&s_gcm_pending, memory_order_relaxed) &&
+                             !atomic_load_explicit(&s_user_pending, memory_order_relaxed), 1)) return;
+#endif
+    }
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();
@@ -1538,6 +1566,20 @@ static __declspec(align(64)) int s_spu_blk_w = 0;   /* its own line: written on 
 /* EA -> IO through the mapping list (range lookup; the by-ea helper is exact). */
 static u32 gcm_ea2io_range(u32 ea, u32* room)
 {
+    if (gcm_walk_fast_on()) {
+        const u32 p = ea >> 20;
+        const u16 io_p = s_io_address_table[p];
+        if (io_p == 0xFFFFu) return 0xFFFFFFFFu;
+        const u32 off = ea & 0xFFFFFu;
+        u32 rem = 0x100000u - off;
+        if (room) {
+            /* If a 1 MB page boundary is crossed inside a <=256KB PUT, extend across contiguous IO pages. */
+            if (rem < 0x40000u && p + 1u < 65536u && s_io_address_table[p + 1u] == (u16)(io_p + 1u))
+                rem += 0x100000u;
+            *room = rem;
+        }
+        return ((u32)io_p << 20) | off;
+    }
     for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
         IoMapping* m = &s_io_mappings[i];
         if (!m->active || !m->size) continue;
@@ -2895,6 +2937,15 @@ void cellGcm_pace_note_present(void)
     s_pace.last_present = lp; s_pace.rel_t = rt; s_pace.win0 = now;
 }
 
+/* Called right after Present (rsx_live_draw.c ld_present) when Streamline / NVIDIA Reflex is active. */
+void cellGcm_pace_after_present(void)
+{
+#ifdef _WIN32
+    extern void rsx_dlss_reflex_frame_tick(void);
+    rsx_dlss_reflex_frame_tick();
+#endif
+}
+
 /* Set while this thread runs the FIFO walker (which holds s_gcm_fifo_lock and
  * must not sleep): a flip it decodes is paced by the walker instead. */
 static PPU_THREAD_LOCAL int t_in_fifo_walker;
@@ -3486,6 +3537,11 @@ static int gcm_packet_has_special(u32 type, u32 method, u32 count)
     static const u32 sp[6] = { 0x50u, 0x1A8u, 0x17C8u, 0x1800u, 0x1D70u, 0x1D74u };
     if (type != 0) return gcm_walk_special(method);
     const u32 last = method + (count - 1u) * 4u;
+    if (gcm_walk_fast_on()) {
+        if (__builtin_expect(last < 0x50u || method > 0x1D74u, 0)) return 0;
+        if (__builtin_expect(method > 0x1A8u && last < 0x17C8u, 1)) return 0;
+        if (__builtin_expect(method > 0x1800u && last < 0x1D70u, 0)) return 0;
+    }
     for (int k = 0; k < 6; k++)
         if (sp[k] >= method && sp[k] <= last) return 1;
     return 0;
@@ -3509,6 +3565,20 @@ static void gcm_mhash_frame(void)
     if (s_mhash_on == 2) { gcm_p0_frame(); return; }   /* fps240 P0 (2026-12-03) */
     printf("[mhash] flip %llu: %llu words, hash %016llX%c", ++s_mhash_frame, s_mhash_n, s_mhash, 10);
     s_mhash = 0xCBF29CE484222325ull; s_mhash_n = 0;
+}
+
+#include "rsx_twin.inc"   /* EDGE_TWIN: a character's second copy, left out by its counts */
+/* The calls of EDGE_TWIN in the walker and in the report writer: helpers, because an `if` added to those functions
+ * would void their PGO profile (their control flow is hashed; a call does not count). */
+static inline void gcm_twin_report(u32 rtype, u32 rea) { if (rtype == 1u && gcm_twin_want()) tw_written(rea); }
+static inline void gcm_twin_method(u32 m, u32 dea)   /* the report's number goes with its queries */
+{
+    extern void rsx_live_draw_twin_tag(u32 seq);
+    if (m != 0x1800u || !gcm_twin_want()) return;
+    const u32 rw = vm_read32(dea);
+    const u32 rea = (rw >> 24) == 1u && !(rw & 15u) && (s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u) ?
+                    gcm_io2ea(rw & 0xFFFFFFu) : 0u;
+    rsx_live_draw_twin_tag(rea ? tw_walk(rea) : 0u);
 }
 
 /* GCM_ZPASS_INC=<n>: the ZPASS counter accumulates n per
@@ -3614,6 +3684,7 @@ static void gcm_report_get(u32 v, u32 dea, u32 dma, u32 getoff)
             vm_write32(rea + 4u, (u32)ts);
             if (wv) vm_write32(rea + 8u, val);
             vm_write32(rea + 12u, 0u);
+            gcm_twin_report(rtype, rea);   /* EDGE_TWIN */
             if (s_rd_on > 0) gcm_rd_write(rea);
         } else { static int un = 0; if (un < 4 && ++un) printf("[GET_REPORT] main-memory offset 0x%X is not IO-mapped%c", off, 10); }
     } else if (idx < CELL_GCM_MAX_REPORT_COUNT) {
@@ -4078,8 +4149,24 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * short of `put` every tick is the signature of a FIFO that can never
      * catch up, and the reason is the whole diagnosis. */
     const char* why = "caught-up";
+    const int wf = gcm_walk_fast_on();
+    u32 c_io_page = 0xFFFFFFFFu, c_ea_base = 0u, c_gen = 0u;
     while (s_fifo_getoff != put && budget-- > 0) {
-        u32 ea = gcm_io2ea(s_fifo_getoff);
+        u32 ea;
+        if (wf) {
+            const u32 pg = s_fifo_getoff >> 20;
+            const u32 mg = __atomic_load_n(&s_io_map_gen, __ATOMIC_RELAXED);
+            if (__builtin_expect(pg == c_io_page && mg == c_gen && c_ea_base != 0u, 1)) {
+                ea = c_ea_base | (s_fifo_getoff & 0xFFFFFu);
+            } else {
+                ea = gcm_io2ea(s_fifo_getoff);
+                c_io_page = pg;
+                c_ea_base = ea & ~0xFFFFFu;
+                c_gen = mg;
+            }
+        } else {
+            ea = gcm_io2ea(s_fifo_getoff);
+        }
         if (!ea) {
             /* get is sitting on an IO offset with no mapping -- the title
              * branched into a region and then unmapped it, or the offset was
@@ -4113,9 +4200,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
         if (s_fifo_getoff < put) s_last_ring_off = s_fifo_getoff + 4;
-        s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
-        s_tr_w[s_tr_i % GCM_TRACE_N] = w;
-        s_tr_i++;
+        if (!wf || s_gcm_trace_ring) {
+            s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
+            s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+            s_tr_i++;
+        }
         u32 type = w >> 29;
 
         if ((w & 0xFFFF0000u) == 0xFEAD0000u && gcm_flip_pace_wait()) {
@@ -4756,6 +4845,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   extern u32 g_gcm_method_ea;
                   g_gcm_method_ea = dea;   /* where this argument came from (LD_TEXOFF_DBG) */
                   if (live) {
+                      gcm_twin_method(m, dea);   /* EDGE_TWIN */
                       if (s_mhash_on > 0) gcm_mhash((subch << 13) | m, vm_read32(dea));
                       rsx_live_draw_method((subch << 13) | m, vm_read32(dea));
                   } }
